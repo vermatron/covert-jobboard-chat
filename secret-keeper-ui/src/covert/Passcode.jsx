@@ -61,7 +61,7 @@ export default function Passcode({ onEnter, onClose }) {
         )}
         <input
           type="password"
-          inputMode="numeric"
+          inputMode={admin ? 'text' : 'numeric'}
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="Code"
