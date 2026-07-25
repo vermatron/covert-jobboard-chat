@@ -9,6 +9,7 @@ export default function AdminInbox({ session, onLock }) {
   const [text, setText] = useState('')
   const openIdRef = useRef(null)
   const endRef = useRef(null)
+  const [showList, setShowList] = useState(true) // mobile: sidebar slide-over
 
   const pendingOpen = useRef(false) // set when we start a new chat; adopt next history
 
@@ -35,6 +36,7 @@ export default function AdminInbox({ session, onLock }) {
   function open(id) {
     setOpenId(id); openIdRef.current = id
     setMessages([])
+    setShowList(false) // collapse the list on mobile so the thread gets the screen
     send({ type: 'open', sessionId: id })
   }
 
@@ -66,7 +68,13 @@ export default function AdminInbox({ session, onLock }) {
 
   return (
     <div className="fixed inset-0 z-40 flex bg-alibaba-gray-900 text-white">
-      <aside className="w-72 shrink-0 overflow-y-auto border-r border-white/10">
+      {/* Backdrop behind the slide-over list on mobile */}
+      {showList && (
+        <div className="fixed inset-0 z-40 bg-black/50 md:hidden" onClick={() => setShowList(false)} />
+      )}
+      <aside
+        className={`${showList ? 'translate-x-0' : '-translate-x-full'} fixed inset-y-0 left-0 z-50 w-72 max-w-[80%] overflow-y-auto border-r border-white/10 bg-alibaba-gray-900 transition-transform md:static md:z-auto md:max-w-none md:translate-x-0`}
+      >
         <div className="flex items-center justify-between p-4">
           <h2 className="font-semibold">Inbox</h2>
           <div className="flex items-center gap-3">
@@ -87,13 +95,19 @@ export default function AdminInbox({ session, onLock }) {
         ))}
       </aside>
 
-      <div className="flex flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col">
         {!openId ? (
-          <div className="flex flex-1 items-center justify-center text-white/40">Select a thread</div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-white/40">
+            <button onClick={() => setShowList(true)} className="rounded-lg bg-white/10 px-4 py-2 text-white md:hidden">☰ Threads</button>
+            <span>Select a thread</span>
+          </div>
         ) : (
           <>
             <header className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-              <p className="font-semibold">{openNick}</p>
+              <div className="flex min-w-0 items-center gap-3">
+                <button onClick={() => setShowList(true)} className="shrink-0 text-white/70 hover:text-white md:hidden" aria-label="Show threads">☰</button>
+                <p className="truncate font-semibold">{openNick}</p>
+              </div>
               <button
                 onClick={archive}
                 className="rounded-lg bg-white/10 px-3 py-1.5 text-sm text-red-300 hover:bg-red-500/20"
