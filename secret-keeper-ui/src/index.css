@@ -1,0 +1,33 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply font-sans text-alibaba-gray-700;
+  }
+}
+
+@layer components {
+  .btn-primary {
+    @apply bg-alibaba-orange hover:bg-alibaba-darkOrange text-white font-semibold py-3 px-6 rounded-lg transition-colors duration-200;
+  }
+
+  .btn-secondary {
+    @apply bg-white border-2 border-alibaba-gray-300 hover:border-alibaba-orange text-alibaba-gray-700 font-semibold py-3 px-6 rounded-lg transition-colors duration-200;
+  }
+
+  .card {
+    @apply bg-white rounded-xl shadow-sm border border-alibaba-gray-200 p-6 hover:shadow-md transition-shadow duration-200;
+  }
+
+  .section-title {
+    @apply text-3xl md:text-4xl font-bold text-alibaba-gray-800 mb-4;
+  }
+
+  .section-subtitle {
+    @apply text-lg text-alibaba-gray-600 mb-8;
+  }
+}

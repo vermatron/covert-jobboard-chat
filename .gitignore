@@ -1,0 +1,17 @@
+# dependencies & build output — reinstalled/rebuilt on each machine
+node_modules/
+secret-keeper-ui/dist/
+
+# chat transcripts & session metadata — NEVER commit (contains real messages)
+server/data/
+
+# retired Kotlin API (superseded by server/) — not pushed
+secret-keeper-api/
+
+# local env / secrets
+.env
+.env.*
+
+# OS cruft
+.DS_Store
+*.log

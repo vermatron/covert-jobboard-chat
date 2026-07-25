@@ -1,0 +1,158 @@
+// Static dummy job data — the cover. No backend needed; ships in the bundle.
+export const jobs = [
+  {
+    id: 'sr-frontend-eng',
+    title: 'Senior Frontend Engineer',
+    company: 'Northwind Labs',
+    location: 'Remote · US',
+    type: 'Full-time',
+    salary: '$150k – $190k',
+    tags: ['React', 'TypeScript', 'Design Systems'],
+    team: 'Product Engineering',
+    posted: '2 days ago',
+    summary:
+      'Own the component library and design-system tooling powering our customer-facing apps.',
+    about:
+      'Northwind Labs builds analytics tooling used by thousands of small businesses. We are a remote-first team of 40 that ships every day and cares deeply about craft.',
+    responsibilities: [
+      'Lead architecture of our shared React component library',
+      'Partner with design to turn Figma systems into accessible, themeable code',
+      'Mentor engineers and raise the bar on frontend quality',
+      'Drive performance budgets and Core Web Vitals across surfaces',
+    ],
+    requirements: [
+      '6+ years building production web applications',
+      'Deep React + TypeScript expertise',
+      'Experience owning a design system or component library',
+      'Strong eye for accessibility (WCAG) and performance',
+    ],
+    perks: ['Fully remote', 'Home-office stipend', '4-day release weeks', 'Equity'],
+  },
+  {
+    id: 'backend-platform',
+    title: 'Backend Platform Engineer',
+    company: 'Harbor Data',
+    location: 'New York, NY · Hybrid',
+    type: 'Full-time',
+    salary: '$160k – $205k',
+    tags: ['Go', 'Kubernetes', 'Distributed Systems'],
+    team: 'Platform',
+    posted: '5 days ago',
+    summary: 'Build the multi-tenant data plane that ingests billions of events a day.',
+    about:
+      'Harbor Data powers real-time pipelines for fintech customers. Reliability is the product; we obsess over latency, correctness, and clean abstractions.',
+    responsibilities: [
+      'Design and operate high-throughput ingestion services in Go',
+      'Own reliability for the streaming data plane (SLOs, on-call, chaos testing)',
+      'Improve developer experience with self-serve platform tooling',
+    ],
+    requirements: [
+      '5+ years backend / distributed systems',
+      'Production Go and Kubernetes experience',
+      'Comfort with observability, load testing, and incident response',
+    ],
+    perks: ['Hybrid NYC', 'Learning budget', 'Paid on-call', 'Equity'],
+  },
+  {
+    id: 'product-designer',
+    title: 'Product Designer',
+    company: 'Lantern',
+    location: 'Remote · EU',
+    type: 'Full-time',
+    salary: '€70k – €95k',
+    tags: ['Figma', 'UX Research', 'Prototyping'],
+    team: 'Design',
+    posted: '1 week ago',
+    summary: 'Shape end-to-end product experiences from research through polished UI.',
+    about:
+      'Lantern helps nonprofits run their programs. Small team, big mission, and a designer-led culture.',
+    responsibilities: [
+      'Run discovery and usability research with real users',
+      'Design flows and high-fidelity UI in Figma',
+      'Maintain and evolve the design system alongside engineering',
+    ],
+    requirements: [
+      '4+ years product design',
+      'Strong portfolio across web and mobile',
+      'Comfortable owning research and visual design',
+    ],
+    perks: ['Remote EU', 'Mission-driven', 'Conference budget', 'Flexible hours'],
+  },
+  {
+    id: 'devops-sre',
+    title: 'Site Reliability Engineer',
+    company: 'Harbor Data',
+    location: 'Remote · US',
+    type: 'Full-time',
+    salary: '$155k – $200k',
+    tags: ['Terraform', 'AWS', 'Observability'],
+    team: 'SRE',
+    posted: '3 days ago',
+    summary: 'Keep a demanding real-time platform fast, safe, and boring to operate.',
+    about:
+      'Join the SRE team keeping Harbor Data’s pipelines humming. We automate everything and treat toil as a bug.',
+    responsibilities: [
+      'Own infrastructure-as-code across AWS with Terraform',
+      'Build observability and alerting that catches issues before customers do',
+      'Lead blameless incident reviews and reliability improvements',
+    ],
+    requirements: [
+      '4+ years SRE / DevOps',
+      'Deep AWS + Terraform experience',
+      'Strong scripting and automation instincts',
+    ],
+    perks: ['Remote', 'Paid on-call', 'Home-office stipend', 'Equity'],
+  },
+  {
+    id: 'data-scientist',
+    title: 'Data Scientist, Growth',
+    company: 'Northwind Labs',
+    location: 'Remote · US',
+    type: 'Full-time',
+    salary: '$140k – $180k',
+    tags: ['Python', 'SQL', 'Experimentation'],
+    team: 'Growth',
+    posted: '6 days ago',
+    summary: 'Turn product data into experiments that move activation and retention.',
+    about:
+      'Work at the intersection of product and data, designing experiments that shape our roadmap.',
+    responsibilities: [
+      'Design and analyze A/B experiments end to end',
+      'Build models for activation, retention, and churn',
+      'Partner with product to translate insight into roadmap',
+    ],
+    requirements: [
+      '3+ years in data science / analytics',
+      'Fluent in Python and SQL',
+      'Solid grounding in statistics and experimentation',
+    ],
+    perks: ['Remote', 'Learning budget', 'Flexible hours', 'Equity'],
+  },
+  {
+    id: 'mobile-eng',
+    title: 'Mobile Engineer (iOS)',
+    company: 'Lantern',
+    location: 'Remote · Global',
+    type: 'Contract',
+    salary: '$90 – $130 / hr',
+    tags: ['Swift', 'SwiftUI', 'iOS'],
+    team: 'Mobile',
+    posted: '4 days ago',
+    summary: 'Ship a delightful iOS app that field teams rely on every day.',
+    about:
+      'Contract role with strong potential to convert. You’ll own the iOS app end to end.',
+    responsibilities: [
+      'Build and ship features in SwiftUI',
+      'Improve offline-first reliability for field use',
+      'Collaborate closely with design and backend',
+    ],
+    requirements: [
+      '4+ years iOS development',
+      'Strong Swift + SwiftUI',
+      'Experience with offline sync and performance tuning',
+    ],
+    perks: ['Fully remote', 'Flexible contract', 'Path to full-time'],
+  },
+]
+
+export const getJob = (id) => jobs.find((j) => j.id === id)

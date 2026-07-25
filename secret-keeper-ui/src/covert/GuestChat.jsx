@@ -1,0 +1,87 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useChatSocket } from './useChatSocket'
+
+// Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
+// server session (previous ones are not loaded, per the 60-min rule).
+export default function GuestChat({ session, setSession, onLock }) {
+  const [messages, setMessages] = useState([])
+  const [text, setText] = useState('')
+  const [seenAt, setSeenAt] = useState(0) // guest's prior "last seen" ts
+  const endRef = useRef(null)
+
+  const onEvent = useCallback((ev) => {
+    if (ev.type === 'history') { setMessages(ev.messages); setSeenAt(ev.seenAt ?? 0) }
+    else if (ev.type === 'message') setMessages((m) => [...m, ev.message])
+    else if (ev.type === 'archived') onLock() // admin archived: drop to cover site
+  }, [onLock])
+
+  // Divider before the first admin message newer than what the guest last saw.
+  const unreadIdx = messages.findIndex((m) => m.from === 'admin' && m.ts > seenAt)
+
+  const { ready, send } = useChatSocket(session.token, onEvent)
+
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages])
+
+  function submit(e) {
+    e.preventDefault()
+    if (!text.trim()) return
+    send({ type: 'send', text: text.trim() })
+    setText('')
+  }
+
+  async function newSession() {
+    const res = await fetch('/api/session/new', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${session.token}` },
+    })
+    if (!res.ok) return
+    const data = await res.json()
+    setMessages([])
+    setSession({ ...session, token: data.token, sessionId: data.sessionId })
+  }
+
+  return (
+    <div className="fixed inset-0 z-40 flex flex-col bg-alibaba-gray-900 text-white">
+      <header className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+        <div>
+          <p className="font-semibold">{session.nickname}</p>
+          <p className="text-xs text-white/40">{ready ? 'connected' : 'connecting…'}</p>
+        </div>
+        <div className="flex gap-2">
+          <button onClick={newSession} className="rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20">New session</button>
+          <button onClick={onLock} className="rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20">Close</button>
+        </div>
+      </header>
+
+      <div className="flex-1 space-y-2 overflow-y-auto px-4 py-4">
+        {messages.map((m, i) => (
+          <div key={m.id}>
+            {i === unreadIdx && (
+              <div className="my-3 flex items-center gap-2 text-xs text-alibaba-orange">
+                <span className="h-px flex-1 bg-alibaba-orange/40" />
+                New messages
+                <span className="h-px flex-1 bg-alibaba-orange/40" />
+              </div>
+            )}
+            <div className={`flex ${m.from === 'guest' ? 'justify-end' : 'justify-start'}`}>
+              <div className={`max-w-[75%] rounded-2xl px-4 py-2 ${m.from === 'guest' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
+                {m.text}
+              </div>
+            </div>
+          </div>
+        ))}
+        <div ref={endRef} />
+      </div>
+
+      <form onSubmit={submit} className="flex gap-2 border-t border-white/10 p-3">
+        <input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="Message"
+          className="flex-1 rounded-full bg-white/10 px-4 py-2.5 outline-none placeholder-white/40"
+        />
+        <button className="rounded-full bg-alibaba-orange px-5 font-semibold hover:bg-alibaba-darkOrange">Send</button>
+      </form>
+    </div>
+  )
+}

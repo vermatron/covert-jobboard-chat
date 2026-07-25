@@ -1,0 +1,75 @@
+import { Link, useLocation } from 'react-router-dom'
+import { BriefcaseIcon, MagnifyingGlassIcon, BellIcon, UserCircleIcon } from '@heroicons/react/24/outline'
+
+// Job-board cover shell. The footer copyright "·" is the hidden 3-click trigger
+// (onSecret). Nothing here references a chat.
+export default function Layout({ children, onSecret }) {
+  const location = useLocation()
+  const nav = [
+    { path: '/', label: 'Jobs' },
+    { path: '/', label: 'Companies' },
+    { path: '/', label: 'Salaries' },
+    { path: '/', label: 'For Employers' },
+  ]
+
+  return (
+    <div className="min-h-screen flex flex-col bg-alibaba-gray-50">
+      <header className="bg-white shadow-sm sticky top-0 z-30">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex justify-between items-center py-3">
+            <Link to="/" className="flex items-center space-x-2">
+              <BriefcaseIcon className="w-7 h-7 text-alibaba-orange" />
+              <span className="text-2xl font-bold text-alibaba-gray-800">Rolefinder</span>
+            </Link>
+            <nav className="hidden md:flex space-x-1">
+              {nav.map((l, i) => (
+                <Link key={i} to={l.path} className="px-4 py-2 rounded-lg text-sm font-medium text-alibaba-gray-700 hover:bg-alibaba-gray-100">
+                  {l.label}
+                </Link>
+              ))}
+            </nav>
+            <div className="flex items-center space-x-3">
+              <button className="p-2 hover:bg-alibaba-gray-100 rounded-lg"><MagnifyingGlassIcon className="w-5 h-5 text-alibaba-gray-600" /></button>
+              <button className="p-2 hover:bg-alibaba-gray-100 rounded-lg"><BellIcon className="w-5 h-5 text-alibaba-gray-600" /></button>
+              <button className="hidden sm:block btn-primary py-2 px-4 text-sm">Sign in</button>
+              <UserCircleIcon className="w-8 h-8 text-alibaba-gray-400 sm:hidden" />
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-grow">{children}</main>
+
+      <footer className="bg-alibaba-gray-800 text-white mt-16">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-2 md:grid-cols-4 gap-8">
+          <div>
+            <h3 className="text-lg font-bold mb-4">Rolefinder</h3>
+            <p className="text-alibaba-gray-400 text-sm">Where great people meet great teams.</p>
+          </div>
+          {['For Candidates', 'For Employers', 'Company'].map((h) => (
+            <div key={h}>
+              <h3 className="font-semibold mb-4">{h}</h3>
+              <ul className="space-y-2 text-sm text-alibaba-gray-400">
+                <li><a href="#" className="hover:text-alibaba-orange">Browse Jobs</a></li>
+                <li><a href="#" className="hover:text-alibaba-orange">Career Advice</a></li>
+                <li><a href="#" className="hover:text-alibaba-orange">Help Center</a></li>
+              </ul>
+            </div>
+          ))}
+        </div>
+        <div className="border-t border-alibaba-gray-700 py-6 text-center text-sm text-alibaba-gray-400">
+          {/* hidden trigger: the middle dot. 3 clicks. */}
+          <p>
+            &copy; 2026 Rolefinder, Inc.{' '}
+            <span
+              onClick={onSecret}
+              className="cursor-default select-none px-1"
+              aria-hidden="true"
+            >·</span>{' '}
+            Privacy · Terms · Sitemap
+          </p>
+        </div>
+      </footer>
+    </div>
+  )
+}

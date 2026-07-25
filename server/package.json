@@ -1,0 +1,15 @@
+{
+  "name": "covert-jobboard-server",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node index.js",
+    "codes": "node -e \"import('./auth.js').then(a=>{console.log('guest code:',a.computeCode(),'(day*month+year)');console.log('admin password:',a.adminPassword())})\"",
+    "chats": "node admin-cli.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
