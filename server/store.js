@@ -110,7 +110,49 @@ export class FileStore {
     } catch {
       return []
     }
-    return raw.split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    const rows = raw.split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    // Fold attachment tombstones: newest attach-archive/attach-restore per
+    // attachId wins. Tombstones are control rows, not messages, so drop them
+    // from the returned list after applying their effect to the refs.
+    const archived = new Map() // attachId -> boolean (true if archived)
+    for (const r of rows) {
+      if (r.type === 'attach-archive') archived.set(r.attachId, true)
+      else if (r.type === 'attach-restore') archived.set(r.attachId, false)
+    }
+    return rows
+      .filter((r) => r.type !== 'attach-archive' && r.type !== 'attach-restore')
+      .map((r) => {
+        if (!r.attachments?.length) return r
+        return {
+          ...r,
+          attachments: r.attachments.map((a) =>
+            archived.has(a.id) ? { ...a, archived: archived.get(a.id) } : a),
+        }
+      })
+  }
+
+  // Append-only tombstones for attachment delete/restore. The blob bytes are
+  // never touched; getSession folds these into the refs' `archived` flag.
+  archiveAttachment(sessionId, attachId, by, now) {
+    return this._serialize(() =>
+      fs.appendFile(this._file(sessionId),
+        JSON.stringify({ type: 'attach-archive', attachId, by, ts: now }) + '\n'))
+  }
+
+  restoreAttachment(sessionId, attachId, now) {
+    return this._serialize(() =>
+      fs.appendFile(this._file(sessionId),
+        JSON.stringify({ type: 'attach-restore', attachId, ts: now }) + '\n'))
+  }
+
+  // The CLI restore only knows an attachId. Scan sessions' JSONL for the record
+  // that carries an attachment with that ref id, return its sessionId.
+  async findSessionByAttachment(attachId) {
+    for (const sessionId of Object.keys(this.meta)) {
+      const msgs = await this.getSession(sessionId)
+      if (msgs.some((m) => m.attachments?.some((a) => a.id === attachId))) return sessionId
+    }
+    return null
   }
 
   // Advance the guest's "last seen" marker to now, returning the PREVIOUS value

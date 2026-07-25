@@ -91,10 +91,32 @@ npm run chats restore <sessionId> # un-archive: chat returns to the inbox
 After `restore`, restart the server so the running process reloads metadata
 from disk.
 
+## Attachments (images & gifs)
+
+Both guest and admin can attach images with the **📎** button in the composer.
+A gif is just an image file, so "send a gif" means uploading a `.gif` you have -
+there is **no catalog search** (Giphy/Tenor), on purpose: search would need an
+API key and phone home, breaking the self-contained/offline posture.
+
+- Allowed types: `png`, `jpeg`, `gif`, `webp`. Max **10 MB** per file.
+- Bytes are stored locally in `server/data/blobs/` (already gitignored, never
+  committed). The chat transcript stores only a reference, not the bytes.
+- **Delete = archive**: either side can tap **🗑** on any attachment. It turns
+  into a "removed" placeholder for everyone, but the blob is **never deleted
+  from disk** - same retention rule as archived chats.
+
+Restore a deleted attachment (command-line only, like chat restore):
+
+```bash
+cd server
+npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see it
+```
+
 ## Tests
 
 ```bash
-cd server && npm test   # store ordering/archive, code determinism, rate limit, 60-min window
+cd server && npm test   # store ordering/archive, code determinism, rate limit,
+                        # 60-min window, blob guard, attachment tombstone fold
 ```
 
 ## Deploy on the Pi (and the one real security control)
@@ -123,6 +145,5 @@ in `auth.js` when you want real resistance, no other changes needed.
 
 ## Not yet (by design)
 
-Multimedia (schema already carries an empty `attachments` array), duress
-passcode, time-window availability, a user-facing delete button (`archive()`
-backs it), and the SQLite backend.
+Gif catalog search (needs an API key + egress; upload covers gifs today),
+duress passcode, time-window availability, and the SQLite backend.

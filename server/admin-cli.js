@@ -2,9 +2,10 @@
 // Command-line restore for archived chats — no UI. Operates on the same
 // DATA_DIR the server uses.
 //
-//   node admin-cli.js list [nickname]     list archived chats (optionally filtered)
-//   node admin-cli.js show <sessionId>    print an archived chat's messages
-//   node admin-cli.js restore <sessionId> un-archive: chat returns to the inbox
+//   node admin-cli.js list [nickname]              list archived chats (optionally filtered)
+//   node admin-cli.js show <sessionId>             print an archived chat's messages
+//   node admin-cli.js restore <sessionId>          un-archive: chat returns to the inbox
+//   node admin-cli.js restore-attachment <attachId> un-archive a deleted attachment
 //
 // NOTE: if the server is running, restart it after `restore` so it reloads
 // metadata from disk (the live process caches it in memory).
@@ -32,17 +33,27 @@ if (cmd === 'list') {
   if (!arg) { console.error('usage: show <sessionId>'); process.exit(1) }
   const msgs = await store.getSession(arg)
   if (!msgs.length) { console.log('No messages (unknown or empty session).'); process.exit(0) }
-  for (const m of msgs) console.log(`[${when(m.ts)}] ${m.from}: ${m.text}`)
+  for (const m of msgs) {
+    const atts = m.attachments?.map((a) => `[${a.archived ? 'removed ' : ''}${a.name}]`).join(' ') || ''
+    console.log(`[${when(m.ts)}] ${m.from}: ${m.text} ${atts}`.trimEnd())
+  }
 } else if (cmd === 'restore') {
   if (!arg) { console.error('usage: restore <sessionId>'); process.exit(1) }
   const ok = await store.unarchive(arg)
   if (!ok) { console.error('No such session:', arg); process.exit(1) }
   console.log(`Restored ${arg}. Restart the server so it picks up the change.`)
+} else if (cmd === 'restore-attachment') {
+  if (!arg) { console.error('usage: restore-attachment <attachId>'); process.exit(1) }
+  const sessionId = await store.findSessionByAttachment(arg)
+  if (!sessionId) { console.error('No such attachment:', arg); process.exit(1) }
+  await store.restoreAttachment(sessionId, arg, Date.now())
+  console.log(`Restored attachment ${arg} in session ${sessionId}. Reconnect the chat to see it.`)
 } else {
   console.log(`Usage:
-  node admin-cli.js list [nickname]     list archived chats
-  node admin-cli.js show <sessionId>    print an archived chat
-  node admin-cli.js restore <sessionId> un-archive a chat
+  node admin-cli.js list [nickname]               list archived chats
+  node admin-cli.js show <sessionId>              print an archived chat
+  node admin-cli.js restore <sessionId>           un-archive a chat
+  node admin-cli.js restore-attachment <attachId> un-archive a deleted attachment
 
 DATA_DIR = ${DATA_DIR}`)
   process.exit(cmd ? 1 : 0)

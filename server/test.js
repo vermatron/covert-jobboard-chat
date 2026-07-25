@@ -5,12 +5,19 @@ import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { Readable } from 'node:stream'
 import { FileStore, SIXTY_MIN } from './store.js'
+import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
 import { computeCode, RateLimiter } from './auth.js'
 
 async function tmpStore() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'))
   return new FileStore(dir).init()
+}
+
+async function tmpBlobs() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'blobs-'))
+  return new BlobStore(dir).init()
 }
 
 test('append preserves order; getSession reads back in order', async () => {
@@ -71,6 +78,56 @@ test('computeCode is the hand-computable day*month+year rule', () => {
   const now = Date.UTC(2026, 6, 25, 15) // 2026-07-25 in America/New_York
   assert.equal(computeCode(now), computeCode(now))  // deterministic per date
   assert.equal(computeCode(now), String(25 * 7 + 2026)) // = '2201'
+})
+
+test('blob store rejects disallowed MIME, keeps no file', async () => {
+  const b = await tmpBlobs()
+  await assert.rejects(
+    b.write(Readable.from([Buffer.from('hi')]), { mime: 'application/pdf', name: 'x.pdf' }),
+    (e) => e instanceof BadType,
+  )
+  assert.deepEqual(await fs.readdir(b.dir), []) // nothing written
+})
+
+test('blob store aborts oversize upload and leaves no partial', async () => {
+  const b = await tmpBlobs()
+  // A stream that yields just over the cap in one chunk.
+  const big = Readable.from([Buffer.alloc(MAX_BYTES + 1)])
+  await assert.rejects(
+    b.write(big, { mime: 'image/png', name: 'big.png' }),
+    (e) => e instanceof TooLarge,
+  )
+  assert.deepEqual(await fs.readdir(b.dir), []) // partial cleaned up
+})
+
+test('blob store writes an allowed image and reads it back', async () => {
+  const b = await tmpBlobs()
+  const meta = await b.write(Readable.from([Buffer.from('PNGDATA')]), { mime: 'image/png', name: 'a.png' })
+  assert.equal(meta.mime, 'image/png')
+  assert.equal(meta.size, 7)
+  const found = await b.read(meta.blobId)
+  assert.equal(found.mime, 'image/png')
+  assert.equal(await b.read('not-a-uuid'), null) // path-traversal guard
+})
+
+test('attachment tombstones: archive marks removed, restore un-marks (newest wins), bytes retained', async () => {
+  const s = await tmpStore()
+  const b = await tmpBlobs()
+  const meta = await b.write(Readable.from([Buffer.from('IMG')]), { mime: 'image/gif', name: 'c.gif' })
+  const sess = await s.createSession('mia', 'Mia', 1000)
+  await s.append(sess.sessionId, { from: 'guest', text: '', attachments: [meta] }, 1001)
+
+  await s.archiveAttachment(sess.sessionId, meta.id, 'admin', 1002)
+  let msgs = await s.getSession(sess.sessionId)
+  assert.equal(msgs.length, 1)                       // tombstone folded out of the list
+  assert.equal(msgs[0].attachments[0].archived, true)
+  assert.equal((await b.read(meta.blobId)).size, 3)  // blob bytes retained
+
+  await s.restoreAttachment(sess.sessionId, meta.id, 1003)
+  msgs = await s.getSession(sess.sessionId)
+  assert.equal(msgs[0].attachments[0].archived, false) // newest tombstone wins
+
+  assert.equal(await s.findSessionByAttachment(meta.id), sess.sessionId)
 })
 
 test('rate limiter refuses after max attempts in window', () => {

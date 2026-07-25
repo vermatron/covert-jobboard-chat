@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
+import { uploadFile, Attachments } from './attachments.jsx'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
 // server session (previous ones are not loaded, per the 60-min rule).
@@ -7,6 +8,7 @@ export default function GuestChat({ session, setSession, onLock }) {
   const [messages, setMessages] = useState([])
   const [text, setText] = useState('')
   const [seenAt, setSeenAt] = useState(0) // guest's prior "last seen" ts
+  const fileRef = useRef(null)
   const endRef = useRef(null)
 
   const onEvent = useCallback((ev) => {
@@ -28,6 +30,16 @@ export default function GuestChat({ session, setSession, onLock }) {
     send({ type: 'send', text: text.trim() })
     setText('')
   }
+
+  async function pickFile(e) {
+    const file = e.target.files?.[0]
+    e.target.value = '' // allow re-picking the same file
+    if (!file) return
+    const meta = await uploadFile(session.token, file)
+    if (meta) send({ type: 'send', text: '', attachments: [meta] })
+  }
+
+  const deleteAttachment = (attachId) => send({ type: 'archive-attachment', attachId })
 
   async function newSession() {
     const res = await fetch('/api/session/new', {
@@ -66,6 +78,7 @@ export default function GuestChat({ session, setSession, onLock }) {
             <div className={`flex ${m.from === 'guest' ? 'justify-end' : 'justify-start'}`}>
               <div className={`max-w-[75%] rounded-2xl px-4 py-2 ${m.from === 'guest' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
                 {m.text}
+                <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} />
               </div>
             </div>
           </div>
@@ -73,7 +86,9 @@ export default function GuestChat({ session, setSession, onLock }) {
         <div ref={endRef} />
       </div>
 
-      <form onSubmit={submit} className="flex gap-2 border-t border-white/10 p-3">
+      <form onSubmit={submit} className="flex items-center gap-2 border-t border-white/10 p-3">
+        <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" onChange={pickFile} className="hidden" />
+        <button type="button" onClick={() => fileRef.current?.click()} className="shrink-0 rounded-full bg-white/10 px-3 py-2.5 text-lg hover:bg-white/20" aria-label="Attach image">📎</button>
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}

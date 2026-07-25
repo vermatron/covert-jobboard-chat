@@ -4,10 +4,11 @@
 
 import http from 'node:http'
 import path from 'node:path'
-import { promises as fs } from 'node:fs'
+import { promises as fs, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { FileStore } from './store.js'
+import { BlobStore, TooLarge, BadType } from './blobs.js'
 import {
   computeCode, adminPassword, RateLimiter, TokenStore,
 } from './auth.js'
@@ -18,6 +19,7 @@ const UI_DIR = path.join(__dirname, '..', 'secret-keeper-ui', 'dist')
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data')
 
 const store = await new FileStore(DATA_DIR).init()
+const blobs = await new BlobStore(DATA_DIR).init()
 const tokens = new TokenStore()
 const limiter = new RateLimiter({ max: 5, windowMs: 60_000 })
 
@@ -76,9 +78,17 @@ wss.on('connection', (ws, req, auth) => {
       } else if (m.type === 'open') {
         ws.send(JSON.stringify({ type: 'history', sessionId: m.sessionId, messages: await store.getSession(m.sessionId) }))
       } else if (m.type === 'send') {
-        const rec = await store.append(m.sessionId, { from: 'admin', text: m.text }, Date.now())
+        const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments: m.attachments }, Date.now())
         sendTo(guestSockets.get(m.sessionId), { type: 'message', message: rec })
         sendTo(adminSockets, { type: 'message', message: rec }) // sync other admin tabs
+      } else if (m.type === 'archive-attachment') {
+        // Either side can archive any attachment they see. Append a tombstone,
+        // then push fresh history so both sides re-render it as "removed".
+        await store.archiveAttachment(m.sessionId, m.attachId, 'admin', Date.now())
+        const messages = await store.getSession(m.sessionId)
+        const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
+        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt })
+        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages })
       } else if (m.type === 'new') {
         // Admin starts a chat with a not-yet-present user by nickname. When that
         // person later auths with the same name, they resume this thread.
@@ -109,10 +119,17 @@ wss.on('connection', (ws, req, auth) => {
   ws.on('message', async (raw) => {
     const m = JSON.parse(raw)
     if (m.type === 'send') {
-      const rec = await store.append(sessionId, { from: 'guest', text: m.text }, Date.now())
+      const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments: m.attachments }, Date.now())
       sendTo(guestSockets.get(sessionId), { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() }) // unread bump
+    } else if (m.type === 'archive-attachment') {
+      // Guest deletes an attachment in their own thread (any, either side's).
+      await store.archiveAttachment(sessionId, m.attachId, 'guest', Date.now())
+      const messages = await store.getSession(sessionId)
+      const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
+      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt })
+      sendTo(adminSockets, { type: 'history', sessionId, messages })
     }
   })
   // Load history + the guest's prior "seen" marker (for the unread divider),
@@ -155,6 +172,34 @@ const server = http.createServer(async (req, res) => {
     const { code } = await readBody(req)
     if (code !== adminPassword()) return notFound(res)
     return json(res, 200, { token: tokens.issue({ role: 'admin' }) })
+  }
+
+  // Attachment upload: token-gated, raw body, type+size guarded. No token =>
+  // 404 (feature looks absent). Client sends bytes with Content-Type + X-Filename.
+  if (p === '/api/upload' && req.method === 'POST') {
+    const t = tokens.get(bearer(req))
+    if (!t) return notFound(res)
+    try {
+      const meta = await blobs.write(req, {
+        mime: (req.headers['content-type'] || '').split(';')[0].trim(),
+        name: req.headers['x-filename'],
+      })
+      return json(res, 200, { blobId: meta.blobId, meta })
+    } catch (e) {
+      if (e instanceof TooLarge) { res.writeHead(413); return res.end('Too large') }
+      if (e instanceof BadType) return notFound(res) // wrong type looks like no feature
+      res.writeHead(500); return res.end('Upload failed')
+    }
+  }
+
+  // Serve a blob. <img> can't send an Authorization header, so the token rides
+  // in ?token= (same mechanism the WS upgrade uses). No token => 404.
+  if (p.startsWith('/api/blob/') && req.method === 'GET') {
+    if (!tokens.get(url.searchParams.get('token'))) return notFound(res)
+    const found = await blobs.read(p.slice('/api/blob/'.length))
+    if (!found) return notFound(res)
+    res.writeHead(200, { 'content-type': found.mime, 'content-length': found.size })
+    return createReadStream(found.file).pipe(res)
   }
 
   // Static cover site. Everything not matched above is served from the UI build.

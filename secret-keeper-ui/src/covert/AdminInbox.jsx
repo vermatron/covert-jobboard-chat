@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
+import { uploadFile, Attachments } from './attachments.jsx'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
 export default function AdminInbox({ session, onLock }) {
@@ -9,6 +10,7 @@ export default function AdminInbox({ session, onLock }) {
   const [text, setText] = useState('')
   const openIdRef = useRef(null)
   const endRef = useRef(null)
+  const fileRef = useRef(null)
   const [showList, setShowList] = useState(true) // mobile: sidebar slide-over
 
   const pendingOpen = useRef(false) // set when we start a new chat; adopt next history
@@ -53,6 +55,16 @@ export default function AdminInbox({ session, onLock }) {
     send({ type: 'send', sessionId: openId, text: text.trim() })
     setText('')
   }
+
+  async function pickFile(e) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !openId) return
+    const meta = await uploadFile(session.token, file)
+    if (meta) send({ type: 'send', sessionId: openId, text: '', attachments: [meta] })
+  }
+
+  const deleteAttachment = (attachId) => send({ type: 'archive-attachment', sessionId: openId, attachId })
 
   function archive() {
     if (!openId) return
@@ -120,12 +132,15 @@ export default function AdminInbox({ session, onLock }) {
                 <div key={m.id} className={`flex ${m.from === 'admin' ? 'justify-end' : 'justify-start'}`}>
                   <div className={`max-w-[70%] rounded-2xl px-4 py-2 ${m.from === 'admin' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
                     {m.text}
+                    <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} />
                   </div>
                 </div>
               ))}
               <div ref={endRef} />
             </div>
-            <form onSubmit={submit} className="flex gap-2 border-t border-white/10 p-3">
+            <form onSubmit={submit} className="flex items-center gap-2 border-t border-white/10 p-3">
+              <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" onChange={pickFile} className="hidden" />
+              <button type="button" onClick={() => fileRef.current?.click()} className="shrink-0 rounded-full bg-white/10 px-3 py-2.5 text-lg hover:bg-white/20" aria-label="Attach image">📎</button>
               <input
                 value={text}
                 onChange={(e) => setText(e.target.value)}
