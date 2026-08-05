@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
+import { fmt } from './time.js'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
 // server session (previous ones are not loaded, per the 60-min rule).
@@ -79,6 +80,9 @@ export default function GuestChat({ session, setSession, onLock }) {
               <div className={`max-w-[75%] rounded-2xl px-4 py-2 ${m.from === 'guest' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
                 {m.text}
                 <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} />
+                {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
+                    darker on own messages and lighter on the dark bubble. */}
+                <p className={`mt-0.5 text-[10px] ${m.from === 'guest' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
               </div>
             </div>
           </div>

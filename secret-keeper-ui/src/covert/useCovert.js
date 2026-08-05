@@ -7,6 +7,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 //   AWAY_MS  — window blurred / tab hidden / minimized (2 min grace)
 //   IDLE_MS  — window focused but no interaction (2 min)
 // Tab close/unload locks immediately (nothing to grace).
+//
+// This is the AUTH lifetime, not the SESSION lifetime - the two are unrelated
+// clocks. Here: 2 minutes, enforced client-side, and its effect is the overlay
+// closing so you retype the passcode. Separately, store.js on the server keeps
+// a thread resumable by nickname for 60 minutes. A guest can be locked out to
+// the homepage many times an hour and still resume the same thread each time.
 const IDLE_MS = 2 * 60 * 1000
 const AWAY_MS = 2 * 60 * 1000
 
@@ -38,7 +44,7 @@ export function useCovert() {
       clearTimeout(idleTimer.current)
       idleTimer.current = setTimeout(lock, IDLE_MS)
     }
-    // Left the tab/window: start a 60s grace timer instead of locking now.
+    // Left the tab/window: start the away grace timer instead of locking now.
     const leave = () => {
       clearTimeout(awayTimer.current)
       awayTimer.current = setTimeout(lock, AWAY_MS)

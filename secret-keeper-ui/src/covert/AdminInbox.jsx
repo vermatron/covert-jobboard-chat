@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
+import { fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
 export default function AdminInbox({ session, onLock }) {
@@ -76,8 +77,6 @@ export default function AdminInbox({ session, onLock }) {
 
   const openNick = sessions.find((s) => s.sessionId === openId)?.nickname
 
-  const fmt = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-
   return (
     <div className="fixed inset-0 z-40 flex bg-alibaba-gray-900 text-white">
       {/* Backdrop behind the slide-over list on mobile */}
@@ -133,6 +132,9 @@ export default function AdminInbox({ session, onLock }) {
                   <div className={`max-w-[70%] rounded-2xl px-4 py-2 ${m.from === 'admin' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
                     {m.text}
                     <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} />
+                    {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
+                        darker on own messages and lighter on the dark bubble. */}
+                    <p className={`mt-0.5 text-[10px] ${m.from === 'admin' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
                   </div>
                 </div>
               ))}
