@@ -133,10 +133,14 @@ wss.on('connection', (ws, req, auth) => {
     }
   })
   // Load history + the guest's prior "seen" marker (for the unread divider),
-  // then advance the marker to now.
-  Promise.all([store.getSession(sessionId), store.markGuestSeen(sessionId, Date.now())])
-    .then(([messages, seenAt]) =>
-      ws.send(JSON.stringify({ type: 'history', sessionId, messages, seenAt })))
+  // advance the marker to now, and touch presence so the activity clock
+  // reflects "someone connected", not just "someone typed".
+  Promise.all([
+    store.getSession(sessionId),
+    store.markGuestSeen(sessionId, Date.now()),
+    store.touch(sessionId, Date.now()),
+  ]).then(([messages, seenAt]) =>
+    ws.send(JSON.stringify({ type: 'history', sessionId, messages, seenAt })))
 })
 
 // --- HTTP -------------------------------------------------------------------
@@ -151,9 +155,11 @@ const server = http.createServer(async (req, res) => {
     if (!nickname || code !== computeCode()) return notFound(res) // anti-enumeration
     const guest = String(nickname).trim().toLowerCase()
     let session = store.activeSessionFor(guest, Date.now())
-    if (!session) session = await store.createSession(guest, String(nickname).trim(), Date.now())
+    const resumed = !!session
+    if (session) await store.touch(session.sessionId, Date.now()) // presence keeps the window alive
+    else session = await store.createSession(guest, String(nickname).trim(), Date.now())
     const token = tokens.issue({ role: 'guest', guest, nickname, sessionId: session.sessionId })
-    return json(res, 200, { token, sessionId: session.sessionId, resumed: true })
+    return json(res, 200, { token, sessionId: session.sessionId, resumed })
   }
 
   // Explicit "start new session" (guest chose it despite an active one existing).

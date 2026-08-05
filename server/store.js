@@ -54,12 +54,32 @@ export class FileStore {
   async createSession(guest, nickname, now) {
     const sessionId = crypto.randomUUID()
     return this._serialize(async () => {
+      // A nickname keeps exactly one active session. Superseding here (rather
+      // than in each caller) covers every path that can create a session -
+      // explicit "new session", auth with nothing resumable, and admin
+      // starting a thread - without duplicating the archive step three times.
+      for (const m of Object.values(this.meta)) {
+        if (m.guest === guest && !m.archived) m.archived = true // retained, just hidden
+      }
       this.meta[sessionId] = {
         sessionId, guest, nickname,
         createdAt: now, lastActivityAt: now, guestSeenAt: now, archived: false,
       }
       await this._saveMeta()
       return this.meta[sessionId]
+    })
+  }
+
+  // Presence (guest auth resume, WS connect) advances the activity clock
+  // without a message being sent. No-op on an unknown session, and on an
+  // archived one - an archived thread must not come back to life just
+  // because someone connects to it.
+  touch(sessionId, now) {
+    return this._serialize(async () => {
+      const m = this.meta[sessionId]
+      if (!m || m.archived) return
+      m.lastActivityAt = now
+      await this._saveMeta()
     })
   }
 
