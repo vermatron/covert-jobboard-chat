@@ -1,5 +1,6 @@
 import { Link, useLocation } from 'react-router-dom'
 import { BriefcaseIcon, MagnifyingGlassIcon, BellIcon, UserCircleIcon } from '@heroicons/react/24/outline'
+import { MagnifyingGlassIcon as MagnifyingGlassSolid } from '@heroicons/react/24/solid'
 
 // Job-board cover shell. The footer copyright "·" is the hidden 3-click trigger
 // (onSecret). Nothing here references a chat.
@@ -41,7 +42,21 @@ export default function Layout({ children, onSecret }) {
               ))}
             </nav>
             <div className="flex items-center space-x-3">
-              <button className="p-2 hover:bg-alibaba-gray-100 rounded-lg"><MagnifyingGlassIcon className={`w-5 h-5 ${mailWaiting ? 'text-green-600' : 'text-alibaba-gray-600'}`} /></button>
+              {/* Signalling state fills the whole button green with a solid
+                  glyph. A recolored outline icon was too thin to notice at a
+                  glance, which defeats the point - it has to read from across
+                  a room, without becoming a control that does anything. Still
+                  no onClick, title, or tooltip: this is paint only, and a
+                  filled search button is ordinary job-board furniture. */}
+              <button
+                className={mailWaiting
+                  ? 'p-2 rounded-lg bg-green-600 hover:bg-green-700'
+                  : 'p-2 rounded-lg hover:bg-alibaba-gray-100'}
+              >
+                {mailWaiting
+                  ? <MagnifyingGlassSolid className="w-5 h-5 text-white" />
+                  : <MagnifyingGlassIcon className="w-5 h-5 text-alibaba-gray-600" />}
+              </button>
               <button className="p-2 hover:bg-alibaba-gray-100 rounded-lg"><BellIcon className="w-5 h-5 text-alibaba-gray-600" /></button>
               <button className="hidden sm:block btn-primary py-2 px-4 text-sm">Sign in</button>
               <UserCircleIcon className="w-8 h-8 text-alibaba-gray-400 sm:hidden" />

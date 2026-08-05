@@ -171,8 +171,9 @@ design).
 Two icons on the job board change color to say "there's something waiting",
 without saying who or what:
 
-- **Search icon** goes green when the designated guest has admin messages newer
-  than they last saw.
+- **Search icon** fills solid green (white glyph) when the designated guest has
+  admin messages newer than they last saw. A recolored outline was too thin to
+  spot at a glance; a filled search button still reads as ordinary chrome.
 - **Briefcase** in the Rolefinder logo goes green when any live thread holds
   messages the admin hasn't opened.
 
