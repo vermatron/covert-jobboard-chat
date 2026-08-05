@@ -63,6 +63,12 @@ export class BlobStore {
         out.on('error', reject)
       })
     } catch (e) {
+      // createWriteStream opens the fd asynchronously, so on a fast rejection
+      // (the size guard fires on the very first chunk) the open can still be
+      // in flight when we unlink - the file then gets created AFTER the
+      // unlink and the partial survives. Wait for the stream to be fully
+      // closed before deleting.
+      if (!out.closed) await new Promise((r) => out.once('close', r))
       await fs.unlink(file).catch(() => {}) // drop the partial
       throw e
     }
