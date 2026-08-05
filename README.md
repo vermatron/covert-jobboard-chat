@@ -57,9 +57,21 @@ npm run codes
 
 - **Star topology**: one admin (you) is the hub; each guest has a private thread
   and can't see other guests. Guests are keyed by the **nickname** they type.
-- **Two clocks**: *auth* dies on idle/blur/close (re-enter code); the *chat
-  session* lives 60 min — re-auth with the same nickname resumes it, older
-  sessions aren't auto-loaded, and "New session" starts fresh.
+- **Two clocks, and they are unrelated.** Don't conflate them:
+  - **Auth lifetime - 2 minutes** (`useCovert.js`, `IDLE_MS`/`AWAY_MS`).
+    Client-side. Idle, blur, hidden tab, or close and the overlay shuts and the
+    in-memory token is gone. You retype the passcode. This is the primary
+    deniability control.
+  - **Session lifetime - 60 minutes** (`store.js`, `SIXTY_MIN`). Server-side.
+    How long the server will hand your thread back when you re-auth with the
+    same nickname. Unread admin messages extend it to 2 days.
+
+  So the away timer can throw you back to the job board twenty times an hour and
+  you still resume the same conversation each time. Presence counts as activity:
+  authenticating or connecting a socket advances the 60-min clock, so a thread
+  you're sitting in quietly doesn't age out from under you. "New session" starts
+  fresh and archives the previous one, so a nickname always has exactly one live
+  thread.
 - **Storage**: `MessageStore` interface, backed by append-only JSONL per session
   (`store.js`). Swap for SQLite later without touching callers. "Delete" is
   wired as `archive()` (retains data, hides from listings).
@@ -112,11 +124,31 @@ cd server
 npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see it
 ```
 
+## Reactions
+
+Either side can react to any message with one of six fixed emoji: 👍 ❤️ 😂 😮
+😢 🙏. Tap the small `⊕` under a bubble to open the picker. The button is dim
+but always drawn rather than revealed on hover, because hover never fires on a
+phone. Selecting the same emoji again removes it; a different one replaces it.
+Each person gets one reaction per message, and both are shown side by side with
+a faint ring around your own.
+
+The six are enforced server-side (`REACTIONS` in `store.js`); anything else is
+dropped, so a modified client can't inject an arbitrary emoji. Reactions are
+append-only control records, the same pattern the attachment archive/restore
+tombstones already use: nothing is ever rewritten, and a malformed, orphaned,
+or outright corrupt record is skipped - message text and attachments always
+render regardless.
+
+A reaction is deliberately **not** a message. It doesn't advance the 60-minute
+session clock and doesn't flip the green icons, so a stale thread can't be kept
+alive, or a signal raised, by tapping an emoji.
+
 ## Tests
 
 ```bash
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
-                        # 60-min window, blob guard, attachment tombstone fold
+                        # 60-min window, blob guard, attachment/reaction tombstone fold
 ```
 
 ## Deploy on the Pi (and the one real security control)
@@ -134,6 +166,43 @@ Run the server under a process manager (`pm2`, or a systemd unit) so it restarts
 on boot. Note: tokens are in-memory, so a server restart logs everyone out (by
 design).
 
+## Unread signals on the cover site
+
+Two icons on the job board change color to say "there's something waiting",
+without saying who or what:
+
+- **Search icon** goes green when the designated guest has admin messages newer
+  than they last saw.
+- **Briefcase** in the Rolefinder logo goes green when any live thread holds
+  messages the admin hasn't opened.
+
+Both icons stay completely inert - no click handler, no tooltip, no `title`. The
+briefcase still just navigates home because it lives inside the logo link. The
+3-click footer dot remains the only route to the passcode.
+
+The signals are **injected into the HTML at serve time**, not fetched. The cover
+site issues zero requests for them, at load or after - nothing to poll, nothing
+to go stale, no endpoint to find. `index.html` is served `no-store`. If the
+injection marker is ever missing the page just renders normal colors.
+
+They are **global by construction**, not per-visitor. Nobody is authenticated at
+page load, so the server cannot know who is asking. Both bits are therefore the
+same for everyone, and the designated nickname is a server-side constant
+(`SIGNAL_NICKNAME`) that never reaches the browser. Inspect the markup and you
+find two opaque booleans: no nickname, no counts, nothing to correlate.
+
+## Last-seen timestamp
+
+The guest chat header shows a bare local time - the last time the admin logged
+in, rounded to the nearest 15 minutes. The admin's thread list shows each
+person's last activity the same way. No name, no label, no "online"/"offline",
+no presence dot: a bare time reads as UI furniture, a labelled one reads as a
+presence report.
+
+Timestamps are stored as epoch millis and rendered with
+`toLocaleTimeString()`, so everyone sees their own device's timezone. There is
+no timezone code anywhere.
+
 ## Secrecy model — be clear-eyed
 
 Everything except the tunnel is **deniability, not security**: 3-click trigger,
@@ -145,5 +214,10 @@ in `auth.js` when you want real resistance, no other changes needed.
 
 ## Not yet (by design)
 
-Gif catalog search (needs an API key + egress; upload covers gifs today),
+**Clickable links in chat.** Left out on purpose: tapping a link navigates away
+from the page, which trips the 2-minute away timer, closes the overlay, and
+discards the token. A feature whose main effect is to end your session isn't
+worth it. URLs still send and receive fine as plain text - copy and paste.
+
+Also: gif catalog search (needs an API key + egress; upload covers gifs today),
 duress passcode, time-window availability, and the SQLite backend.

@@ -87,31 +87,31 @@ fully working. Part 2 gates Part 3; Parts 1 and 4 are independent of everything.
 ## Part 4 - Reactions
 
 ### 15. Reaction records (server/store.js)
-- [ ] 15.1 Define the six-emoji set server-side and reject anything outside it
-- [ ] 15.2 Append reaction control records keyed by (messageId, actor), mirroring the attachment tombstone shape
-- [ ] 15.3 Fold them in `getSession`: newest per (messageId, actor) wins, toggle-off removes, control rows filtered out of the returned messages
-- [ ] 15.4 Ignore malformed records and records targeting an absent message - message text and attachments must still render
+- [x] 15.1 Define the six-emoji set server-side and reject anything outside it
+- [x] 15.2 Append reaction control records keyed by (messageId, actor), mirroring the attachment tombstone shape
+- [x] 15.3 Fold them in `getSession`: newest per (messageId, actor) wins, toggle-off removes, control rows filtered out of the returned messages
+- [x] 15.4 Ignore malformed records and records targeting an absent message - message text and attachments must still render
 
 ### 16. Reaction transport (server/index.js)
-- [ ] 16.1 WS `react` message accepted from guest and admin, validated against the six-emoji set
-- [ ] 16.2 Broadcast so both sides update, reusing the existing history-refresh pattern the attachment archive flow uses
+- [x] 16.1 WS `react` message accepted from guest and admin, validated against the six-emoji set
+- [x] 16.2 Broadcast so both sides update, reusing the existing history-refresh pattern the attachment archive flow uses
 
 ### 17. Reaction UI (GuestChat.jsx + AdminInbox.jsx)
-- [ ] 17.1 Six-emoji picker on each message bubble
-- [ ] 17.2 Render current reactions on the bubble, showing both parties' reactions
-- [ ] 17.3 Selecting the same emoji toggles it off; a different one replaces it
+- [x] 17.1 Six-emoji picker on each message bubble
+- [x] 17.2 Render current reactions on the bubble, showing both parties' reactions
+- [x] 17.3 Selecting the same emoji toggles it off; a different one replaces it
 
 ### 18. Tests (server/test.js)
-- [ ] 18.1 Add, toggle off, and replace a reaction; newest-per-actor wins
-- [ ] 18.2 Both parties react to one message and both are shown
-- [ ] 18.3 Emoji outside the six are rejected
-- [ ] 18.4 Malformed and orphaned records are ignored without damaging the message
-- [ ] 18.5 Reactions survive a store reload
+- [x] 18.1 Add, toggle off, and replace a reaction; newest-per-actor wins
+- [x] 18.2 Both parties react to one message and both are shown
+- [x] 18.3 Emoji outside the six are rejected
+- [x] 18.4 Malformed and orphaned records are ignored without damaging the message
+- [x] 18.5 Reactions survive a store reload
 
 ## Docs
 
-- [ ] 19.1 README: document the two clocks explicitly (2-min auth lifetime vs 60-min session window) - the current text invites confusing them
-- [ ] 19.2 README: note the green icons under the secrecy model, including that both bits are global by construction and carry no identity
-- [ ] 19.3 README: move clickable links into "Not yet (by design)" with the away-timer reason
-- [ ] 19.4 README: document reactions in the chat feature list
+- [x] 19.1 README: document the two clocks explicitly (2-min auth lifetime vs 60-min session window) - the current text invites confusing them
+- [x] 19.2 README: note the green icons under the secrecy model, including that both bits are global by construction and carry no identity
+- [x] 19.3 README: move clickable links into "Not yet (by design)" with the away-timer reason
+- [x] 19.4 README: document reactions in the chat feature list
 </content>
