@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
+import { ReactionBar } from './reactions.jsx'
 import { fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
@@ -66,6 +67,7 @@ export default function AdminInbox({ session, onLock }) {
   }
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', sessionId: openId, attachId })
+  const react = (messageId, emoji) => send({ type: 'react', sessionId: openId, messageId, emoji })
 
   function archive() {
     if (!openId) return
@@ -135,6 +137,12 @@ export default function AdminInbox({ session, onLock }) {
                     {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
                         darker on own messages and lighter on the dark bubble. */}
                     <p className={`mt-0.5 text-[10px] ${m.from === 'admin' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
+                    <ReactionBar
+                      reactions={m.reactions}
+                      self="admin"
+                      own={m.from === 'admin'}
+                      onReact={(emoji) => react(m.id, emoji)}
+                    />
                   </div>
                 </div>
               ))}

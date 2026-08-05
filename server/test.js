@@ -8,7 +8,7 @@ import os from 'node:os'
 import { Readable } from 'node:stream'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { FileStore, SIXTY_MIN } from './store.js'
+import { FileStore, SIXTY_MIN, REACTIONS } from './store.js'
 import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
 import { computeCode, RateLimiter } from './auth.js'
 
@@ -377,6 +377,129 @@ test('attachment tombstones: archive marks removed, restore un-marks (newest win
   assert.equal(msgs[0].attachments[0].archived, false) // newest tombstone wins
 
   assert.equal(await s.findSessionByAttachment(meta.id), sess.sessionId)
+})
+
+test('reactions: add, toggle off, replace - newest per actor wins', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('mia', 'Mia', 1000)
+  const rec = await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, 1001)
+  const [emoji1, emoji2, emoji3] = [...REACTIONS]
+
+  const applied1 = await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji1, 1002)
+  assert.equal(applied1, emoji1)
+  let msgs = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs[0].reactions, { admin: emoji1 })
+
+  // Same emoji again -> toggle off.
+  const applied2 = await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji1, 1003)
+  assert.equal(applied2, null)
+  msgs = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs[0].reactions, {}) // removed for both parties
+
+  // A different emoji replaces (no prior reaction here, so this is just "add").
+  const applied3 = await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji2, 1004)
+  assert.equal(applied3, emoji2)
+  msgs = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs[0].reactions, { admin: emoji2 })
+
+  // Selecting yet another emoji replaces the older one - newest wins.
+  const applied4 = await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji3, 1005)
+  assert.equal(applied4, emoji3)
+  msgs = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs[0].reactions, { admin: emoji3 })
+})
+
+test('reactions: both parties reacting to one message are both shown', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('kim', 'Kim', 1000)
+  const rec = await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, 1001)
+  const [emoji1, emoji2] = [...REACTIONS]
+
+  await s.reactToMessage(sess.sessionId, rec.id, 'guest', emoji1, 1002)
+  await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji2, 1003)
+
+  const msgs = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs[0].reactions, { guest: emoji1, admin: emoji2 })
+})
+
+test('reactions: emoji outside the fixed six are rejected', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('leo', 'Leo', 1000)
+  const rec = await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, 1001)
+
+  const applied = await s.reactToMessage(sess.sessionId, rec.id, 'admin', '🔥', 1002)
+  assert.equal(applied, null) // rejected outright, nothing written
+
+  const msgs = await s.getSession(sess.sessionId)
+  assert.equal(msgs[0].reactions, undefined) // no reaction recorded at all
+})
+
+test('reactions: malformed and orphaned records are ignored without damaging the message', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('ana', 'Ana', 1000)
+  const rec = await s.append(sess.sessionId, { from: 'guest', text: 'still here' }, 1001)
+  const [emoji1] = [...REACTIONS]
+
+  // Hand-write bad records directly into the JSONL, bypassing reactToMessage's
+  // own validation, to prove getSession's fold is itself fail-safe.
+  const file = path.join(s.dir, `${sess.sessionId}.jsonl`)
+  const badRecords = [
+    { type: 'react', messageId: rec.id, actor: 'guest', emoji: '🔥', ts: 1002 }, // bad emoji
+    { type: 'react', messageId: rec.id, actor: 'stranger', emoji: emoji1, ts: 1003 }, // bad actor
+    { type: 'react', actor: 'guest', emoji: emoji1, ts: 1004 }, // missing messageId
+    { type: 'react', messageId: 'does-not-exist', actor: 'admin', emoji: emoji1, ts: 1005 }, // orphaned target
+    { type: 'react' }, // completely empty
+    {}, // no type at all - used to slip through as a phantom blank message
+  ]
+  for (const r of badRecords) await fs.appendFile(file, JSON.stringify(r) + '\n')
+  await fs.appendFile(file, 'not json at all\n') // truncated/corrupt write
+
+  const msgs = await s.getSession(sess.sessionId)
+  assert.equal(msgs.length, 1) // the real message still renders
+  assert.equal(msgs[0].text, 'still here') // text intact
+  assert.deepEqual(msgs[0].attachments, []) // attachments intact
+  assert.equal(msgs[0].reactions, undefined) // none of the bad records took effect
+
+  // A legitimate reaction still works after all that garbage.
+  await s.reactToMessage(sess.sessionId, rec.id, 'guest', emoji1, 1006)
+  const msgs2 = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs2[0].reactions, { guest: emoji1 })
+})
+
+test('reactions survive a store reload (simulated restart)', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'))
+  const t0 = 1_000_000
+  let s = await new FileStore(dir).init()
+  const sess = await s.createSession('sam', 'Sam', t0)
+  const rec = await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, t0 + 1)
+  const [emoji1, emoji2] = [...REACTIONS]
+  await s.reactToMessage(sess.sessionId, rec.id, 'guest', emoji1, t0 + 2)
+  await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji2, t0 + 3)
+
+  // Simulate a server restart: fresh FileStore instance re-reading the JSONL.
+  s = await new FileStore(dir).init()
+  const msgs = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs[0].reactions, { guest: emoji1, admin: emoji2 })
+})
+
+test('reactions do not affect presence, unread signals, or session resumability', async () => {
+  const s = await tmpStore()
+  const t0 = 1_000_000
+  const sess = await s.createSession('finn', 'Finn', t0)
+  const rec = await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, t0 + 1000) // lastActivityAt = t0+1000
+  const before = s.getMeta(sess.sessionId)
+  const [emoji1] = [...REACTIONS]
+
+  await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji1, t0 + SIXTY_MIN + 1000)
+
+  const after = s.getMeta(sess.sessionId)
+  assert.equal(after.lastActivityAt, before.lastActivityAt) // unchanged - not presence
+  assert.equal(after.lastGuestMsgAt, before.lastGuestMsgAt)
+  assert.equal(after.lastAdminMsgAt, before.lastAdminMsgAt) // still undefined - reacting isn't sending
+  // The session has aged out of the 60-min window and has no unread admin
+  // message (the admin only reacted, never sent), so it correctly reads as
+  // not resumable - a reaction must not keep a dead session alive either.
+  assert.equal(s.activeSessionFor('finn', t0 + SIXTY_MIN + 1000), null)
 })
 
 test('rate limiter refuses after max attempts in window', () => {

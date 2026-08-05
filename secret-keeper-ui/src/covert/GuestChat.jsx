@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
+import { ReactionBar } from './reactions.jsx'
 import { fmt, roundToQuarterHour } from './time.js'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
@@ -46,6 +47,7 @@ export default function GuestChat({ session, setSession, onLock }) {
   }
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', attachId })
+  const react = (messageId, emoji) => send({ type: 'react', messageId, emoji })
 
   async function newSession() {
     const res = await fetch('/api/session/new', {
@@ -91,6 +93,12 @@ export default function GuestChat({ session, setSession, onLock }) {
                 {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
                     darker on own messages and lighter on the dark bubble. */}
                 <p className={`mt-0.5 text-[10px] ${m.from === 'guest' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
+                <ReactionBar
+                  reactions={m.reactions}
+                  self="guest"
+                  own={m.from === 'guest'}
+                  onReact={(emoji) => react(m.id, emoji)}
+                />
               </div>
             </div>
           </div>

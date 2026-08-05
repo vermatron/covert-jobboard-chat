@@ -7,7 +7,7 @@ import path from 'node:path'
 import { promises as fs, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
-import { FileStore } from './store.js'
+import { FileStore, REACTIONS } from './store.js'
 import { BlobStore, TooLarge, BadType } from './blobs.js'
 import {
   computeCode, adminPassword, RateLimiter, TokenStore,
@@ -95,6 +95,15 @@ wss.on('connection', (ws, req, auth) => {
         const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
         sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt })
         sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages })
+      } else if (m.type === 'react') {
+        // Admin sends an explicit sessionId (it's the hub for every thread).
+        // Reject anything outside the fixed six before touching the store.
+        if (!REACTIONS.has(m.emoji)) return
+        await store.reactToMessage(m.sessionId, m.messageId, 'admin', m.emoji, Date.now())
+        const messages = await store.getSession(m.sessionId)
+        const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
+        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
+        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages })
       } else if (m.type === 'new') {
         // Admin starts a chat with a not-yet-present user by nickname. When that
         // person later auths with the same name, they resume this thread.
@@ -132,6 +141,16 @@ wss.on('connection', (ws, req, auth) => {
     } else if (m.type === 'archive-attachment') {
       // Guest deletes an attachment in their own thread (any, either side's).
       await store.archiveAttachment(sessionId, m.attachId, 'guest', Date.now())
+      const messages = await store.getSession(sessionId)
+      const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
+      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
+      sendTo(adminSockets, { type: 'history', sessionId, messages })
+    } else if (m.type === 'react') {
+      // sessionId comes from the guest's own auth token (bound at connection),
+      // NEVER from the client payload - a guest must not be able to react in
+      // someone else's thread. m.sessionId, if present, is ignored.
+      if (!REACTIONS.has(m.emoji)) return
+      await store.reactToMessage(sessionId, m.messageId, 'guest', m.emoji, Date.now())
       const messages = await store.getSession(sessionId)
       const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
       sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
