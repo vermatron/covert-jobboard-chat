@@ -49,40 +49,40 @@ fully working. Part 2 gates Part 3; Parts 1 and 4 are independent of everything.
 ## Part 3 - Presence timestamp + unread signals
 
 ### 9. Admin last-login storage (server/auth.js + store.js)
-- [ ] 9.1 Record `adminLastLoginAt` when admin auth succeeds
-- [ ] 9.2 Store it where **no session iteration can mistake it for a session** - `listSessions()` filters only on `!m.archived`, so a pseudo-session key would render a blank-nickname ghost row in the admin's own inbox. Reserved top-level key skipped explicitly, or a separate file.
-- [ ] 9.3 Test the admin inbox stays free of synthetic rows and resume lookup never considers it
+- [x] 9.1 Record `adminLastLoginAt` when admin auth succeeds
+- [x] 9.2 Store it where **no session iteration can mistake it for a session** - `listSessions()` filters only on `!m.archived`, so a pseudo-session key would render a blank-nickname ghost row in the admin's own inbox. Reserved top-level key skipped explicitly, or a separate file.
+- [x] 9.3 Test the admin inbox stays free of synthetic rows and resume lookup never considers it
 
 ### 10. Guest-side last-seen (GuestChat.jsx)
-- [ ] 10.1 Deliver `adminLastLoginAt` to the guest on connect (extend the existing history payload rather than adding a message type)
-- [ ] 10.2 Render it as a bare local time in the header - no name, no label, no online/offline wording
-- [ ] 10.3 Round to the nearest 15 minutes
-- [ ] 10.4 Render nothing when it has never been recorded
+- [x] 10.1 Deliver `adminLastLoginAt` to the guest on connect (extend the existing history payload rather than adding a message type)
+- [x] 10.2 Render it as a bare local time in the header - no name, no label, no online/offline wording
+- [x] 10.3 Round to the nearest 15 minutes
+- [x] 10.4 Render nothing when it has never been recorded
 
 ### 11. Admin-seen tracking (server/store.js + index.js)
-- [ ] 11.1 Add `adminSeenAt` per session - nothing tracks admin-side read state today
-- [ ] 11.2 Advance it when the admin opens a thread
-- [ ] 11.3 Test that opening a thread clears its unopened state
+- [x] 11.1 Add `adminSeenAt` per session - nothing tracks admin-side read state today
+- [x] 11.2 Advance it when the admin opens a thread
+- [x] 11.3 Test that opening a thread clears its unopened state
 
 ### 12. Signal computation (server/index.js)
-- [ ] 12.1 Designated nickname as a **server-side constant**, never sent to the browser
-- [ ] 12.2 Compute bit A: the designated guest has admin messages newer than their last-seen marker, in a non-archived thread
-- [ ] 12.3 Compute bit B: any non-archived thread has guest messages newer than `adminSeenAt`
-- [ ] 12.4 Confirm archived threads contribute to neither bit
+- [x] 12.1 Designated nickname as a **server-side constant**, never sent to the browser
+- [x] 12.2 Compute bit A: the designated guest has admin messages newer than their last-seen marker, in a non-archived thread
+- [x] 12.3 Compute bit B: any non-archived thread has guest messages newer than `adminSeenAt`
+- [x] 12.4 Confirm archived threads contribute to neither bit
 
 ### 13. Serve-time injection (server/index.js)
-- [ ] 13.1 Inject both bits into `index.html` as opaque meta tags - no nickname, no counts, identical for every visitor
-- [ ] 13.2 Inject in **both** serving paths: the root/normal path and the SPA fallback for extensionless paths
-- [ ] 13.3 Serve `index.html` with `no-store` (it sends no cache headers today)
-- [ ] 13.4 Verify no new endpoint exists and the cover site makes zero extra requests
-- [ ] 13.5 Confirm the built `index.html` still works when injection finds no marker (fail open to normal colors)
+- [x] 13.1 Inject both bits into `index.html` as opaque meta tags - no nickname, no counts, identical for every visitor
+- [x] 13.2 Inject in **both** serving paths: the root/normal path and the SPA fallback for extensionless paths
+- [x] 13.3 Serve `index.html` with `no-store` (it sends no cache headers today)
+- [x] 13.4 Verify no new endpoint exists and the cover site makes zero extra requests
+- [x] 13.5 Confirm the built `index.html` still works when injection finds no marker (fail open to normal colors)
 
 ### 14. Green icons (Layout.jsx)
-- [ ] 14.1 Read both bits from the injected tags at module load - no fetch, no timer, no re-check
-- [ ] 14.2 Search icon green on bit A - conditional class only, icon already has no `onClick`
-- [ ] 14.3 Briefcase icon green on bit B - color only; it stays inside the logo link and keeps navigating home
-- [ ] 14.4 Verify neither icon gains a click handler, tooltip, or title attribute
-- [ ] 14.5 Verify the 3-click footer trigger is still the only route to the passcode
+- [x] 14.1 Read both bits from the injected tags at module load - no fetch, no timer, no re-check
+- [x] 14.2 Search icon green on bit A - conditional class only, icon already has no `onClick`
+- [x] 14.3 Briefcase icon green on bit B - color only; it stays inside the logo link and keeps navigating home
+- [x] 14.4 Verify neither icon gains a click handler, tooltip, or title attribute
+- [x] 14.5 Verify the 3-click footer trigger is still the only route to the passcode
 
 ## Part 4 - Reactions
 

@@ -17,6 +17,15 @@ import crypto from 'node:crypto'
 const SIXTY_MIN = 60 * 60 * 1000
 const TWO_DAYS = 2 * 24 * 60 * 60 * 1000 // unread threads stay resumable this long
 
+// Reserved key for admin presence state inside the flat sessionId -> meta
+// map. sessionIds are crypto.randomUUID() and never start with '_', so this
+// can never collide with a real session. Every session-iterating method
+// below MUST go through _sessions()/_sessionIds() rather than
+// Object.values(this.meta)/Object.keys(this.meta) directly, or this entry
+// would pass the `!m.archived` filter and render as a blank-nickname ghost
+// row in the admin's own inbox.
+const ADMIN_KEY = '_admin'
+
 export class FileStore {
   constructor(dataDir) {
     this.dir = dataDir
@@ -47,6 +56,19 @@ export class FileStore {
     return fs.writeFile(this.metaPath, JSON.stringify(this.meta, null, 2))
   }
 
+  // Every entry in `this.meta` except the reserved admin key. All
+  // session-iterating code must go through these two, never Object.values/
+  // Object.keys(this.meta) directly - see the ADMIN_KEY comment above.
+  _sessions() {
+    return Object.entries(this.meta)
+      .filter(([id]) => id !== ADMIN_KEY)
+      .map(([, m]) => m)
+  }
+
+  _sessionIds() {
+    return Object.keys(this.meta).filter((id) => id !== ADMIN_KEY)
+  }
+
   _file(sessionId) {
     return path.join(this.dir, `${sessionId}.jsonl`)
   }
@@ -58,7 +80,7 @@ export class FileStore {
       // than in each caller) covers every path that can create a session -
       // explicit "new session", auth with nothing resumable, and admin
       // starting a thread - without duplicating the archive step three times.
-      for (const m of Object.values(this.meta)) {
+      for (const m of this._sessions()) {
         if (m.guest === guest && !m.archived) m.archived = true // retained, just hidden
       }
       this.meta[sessionId] = {
@@ -83,6 +105,20 @@ export class FileStore {
     })
   }
 
+  // Admin's last successful login, recorded under the reserved key so it can
+  // never be mistaken for a session (see ADMIN_KEY above). Login time, not
+  // last-message time - the user's call, not a max() of the two.
+  recordAdminLogin(now) {
+    return this._serialize(async () => {
+      this.meta[ADMIN_KEY] = { adminLastLoginAt: now }
+      await this._saveMeta()
+    })
+  }
+
+  getAdminLastLoginAt() {
+    return this.meta[ADMIN_KEY]?.adminLastLoginAt ?? null
+  }
+
   // A session is resumable if it's within the normal 60-min window, OR it has
   // unread admin messages (an admin message newer than the guest last saw) and
   // is still within 2 days — so unread chats don't vanish after an hour.
@@ -96,7 +132,7 @@ export class FileStore {
   // Newest resumable session for a guest; null otherwise (caller offers a new one).
   activeSessionFor(guest, now) {
     let best = null
-    for (const m of Object.values(this.meta)) {
+    for (const m of this._sessions()) {
       if (m.guest !== guest || !this._resumable(m, now)) continue
       if (!best || m.lastActivityAt > best.lastActivityAt) best = m
     }
@@ -118,6 +154,7 @@ export class FileStore {
       await fs.appendFile(this._file(sessionId), JSON.stringify(record) + '\n')
       m.lastActivityAt = now
       if (msg.from === 'admin') m.lastAdminMsgAt = now // tracks unread-for-guest
+      else m.lastGuestMsgAt = now // mirror field: tracks unread-for-admin
       await this._saveMeta()
       return record
     })
@@ -168,7 +205,7 @@ export class FileStore {
   // The CLI restore only knows an attachId. Scan sessions' JSONL for the record
   // that carries an attachment with that ref id, return its sessionId.
   async findSessionByAttachment(attachId) {
-    for (const sessionId of Object.keys(this.meta)) {
+    for (const sessionId of this._sessionIds()) {
       const msgs = await this.getSession(sessionId)
       if (msgs.some((m) => m.attachments?.some((a) => a.id === attachId))) return sessionId
     }
@@ -188,10 +225,23 @@ export class FileStore {
     })
   }
 
+  // Advance the admin's "seen" marker for one thread to now. Nothing tracked
+  // admin-side read state before this; it exists so the briefcase signal can
+  // tell "guest sent something" apart from "guest sent something and the
+  // admin hasn't opened the thread since".
+  markAdminSeen(sessionId, now) {
+    return this._serialize(async () => {
+      const m = this.meta[sessionId]
+      if (!m) return
+      m.adminSeenAt = now
+      await this._saveMeta()
+    })
+  }
+
   // Admin inbox: all sessions (optionally one guest's), newest first,
   // archived excluded from active listing.
   listSessions(guest) {
-    return Object.values(this.meta)
+    return this._sessions()
       .filter((m) => !m.archived && (!guest || m.guest === guest))
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
   }
@@ -208,7 +258,7 @@ export class FileStore {
 
   // Archived sessions, newest first — for the restore CLI.
   listArchived(guest) {
-    return Object.values(this.meta)
+    return this._sessions()
       .filter((m) => m.archived && (!guest || m.guest === guest))
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
   }

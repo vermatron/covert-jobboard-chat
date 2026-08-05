@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
-import { fmt } from './time.js'
+import { fmt, roundToQuarterHour } from './time.js'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
 // server session (previous ones are not loaded, per the 60-min rule).
@@ -9,11 +9,16 @@ export default function GuestChat({ session, setSession, onLock }) {
   const [messages, setMessages] = useState([])
   const [text, setText] = useState('')
   const [seenAt, setSeenAt] = useState(0) // guest's prior "last seen" ts
+  const [adminLastLoginAt, setAdminLastLoginAt] = useState(null) // null = never recorded
   const fileRef = useRef(null)
   const endRef = useRef(null)
 
   const onEvent = useCallback((ev) => {
-    if (ev.type === 'history') { setMessages(ev.messages); setSeenAt(ev.seenAt ?? 0) }
+    if (ev.type === 'history') {
+      setMessages(ev.messages)
+      setSeenAt(ev.seenAt ?? 0)
+      if (ev.adminLastLoginAt) setAdminLastLoginAt(ev.adminLastLoginAt)
+    }
     else if (ev.type === 'message') setMessages((m) => [...m, ev.message])
     else if (ev.type === 'archived') onLock() // admin archived: drop to cover site
   }, [onLock])
@@ -58,7 +63,10 @@ export default function GuestChat({ session, setSession, onLock }) {
       <header className="flex items-center justify-between border-b border-white/10 px-4 py-3">
         <div>
           <p className="font-semibold">{session.nickname}</p>
-          <p className="text-xs text-white/40">{ready ? 'connected' : 'connecting…'}</p>
+          <p className="text-xs text-white/40">
+            {ready ? 'connected' : 'connecting…'}
+            {adminLastLoginAt && <span> · {fmt(roundToQuarterHour(adminLastLoginAt))}</span>}
+          </p>
         </div>
         <div className="flex gap-2">
           <button onClick={newSession} className="rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20">New session</button>

@@ -18,6 +18,11 @@ const PORT = process.env.PORT || 8080
 const UI_DIR = path.join(__dirname, '..', 'secret-keeper-ui', 'dist')
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data')
 
+// The one guest the unread signals watch for. Server-side only - never sent
+// to the browser. Compared case-insensitively against the lowercased `guest`
+// field the store already keys sessions by.
+const SIGNAL_NICKNAME = (process.env.SIGNAL_NICKNAME || 'friend').toLowerCase()
+
 const store = await new FileStore(DATA_DIR).init()
 const blobs = await new BlobStore(DATA_DIR).init()
 const tokens = new TokenStore()
@@ -76,6 +81,7 @@ wss.on('connection', (ws, req, auth) => {
       if (m.type === 'inbox') {
         ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
       } else if (m.type === 'open') {
+        await store.markAdminSeen(m.sessionId, Date.now())
         ws.send(JSON.stringify({ type: 'history', sessionId: m.sessionId, messages: await store.getSession(m.sessionId) }))
       } else if (m.type === 'send') {
         const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments: m.attachments }, Date.now())
@@ -128,19 +134,21 @@ wss.on('connection', (ws, req, auth) => {
       await store.archiveAttachment(sessionId, m.attachId, 'guest', Date.now())
       const messages = await store.getSession(sessionId)
       const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
-      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt })
+      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
       sendTo(adminSockets, { type: 'history', sessionId, messages })
     }
   })
   // Load history + the guest's prior "seen" marker (for the unread divider),
   // advance the marker to now, and touch presence so the activity clock
-  // reflects "someone connected", not just "someone typed".
+  // reflects "someone connected", not just "someone typed". adminLastLoginAt
+  // rides along on the same payload rather than a new message type - it's
+  // the admin's last LOGIN time, not derived from messages.
   Promise.all([
     store.getSession(sessionId),
     store.markGuestSeen(sessionId, Date.now()),
     store.touch(sessionId, Date.now()),
   ]).then(([messages, seenAt]) =>
-    ws.send(JSON.stringify({ type: 'history', sessionId, messages, seenAt })))
+    ws.send(JSON.stringify({ type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })))
 })
 
 // --- HTTP -------------------------------------------------------------------
@@ -177,6 +185,7 @@ const server = http.createServer(async (req, res) => {
     if (!limiter.allow(clientKey(req))) return notFound(res)
     const { code } = await readBody(req)
     if (code !== adminPassword()) return notFound(res)
+    await store.recordAdminLogin(Date.now()) // guest-side last-seen is derived from this
     return json(res, 200, { token: tokens.issue({ role: 'admin' }) })
   }
 
@@ -212,11 +221,52 @@ const server = http.createServer(async (req, res) => {
   return serveStatic(p, res)
 })
 
+const INDEX_FILE = path.join(UI_DIR, 'index.html')
+
+// Bit A: the designated guest has admin messages newer than that guest's
+// last-seen marker, in a non-archived thread. Bit B: any non-archived thread
+// has guest messages newer than the admin's last-seen marker for it. Both are
+// global (nobody is authenticated at page load) and identical for everyone.
+function computeSignals() {
+  let mailWaiting = false   // -> search icon
+  let unopened = false      // -> briefcase icon
+  for (const m of store.listSessions()) { // listSessions already excludes archived
+    if (m.guest === SIGNAL_NICKNAME) {
+      const lastAdmin = m.lastAdminMsgAt ?? 0
+      const lastSeen = m.guestSeenAt ?? m.createdAt ?? 0
+      if (lastAdmin > lastSeen) mailWaiting = true
+    }
+    const lastGuest = m.lastGuestMsgAt ?? 0
+    const lastAdminSeen = m.adminSeenAt ?? 0
+    if (lastGuest > lastAdminSeen) unopened = true
+  }
+  return { mailWaiting, unopened }
+}
+
+// Opaque boolean meta tags, no nickname/count/identifier - see design.md
+// "Serve-time injection vs an endpoint". Fails open: if the marker below is
+// absent from a rebuilt index.html, the replace is a no-op and the page
+// serves exactly as built, icons in their normal colors.
+const SIGNAL_MARKER = '</head>'
+function injectSignals(html) {
+  const { mailWaiting, unopened } = computeSignals()
+  const tags = `<meta name="x-a" content="${mailWaiting}"><meta name="x-b" content="${unopened}"></head>`
+  return html.includes(SIGNAL_MARKER) ? html.replace(SIGNAL_MARKER, tags) : html
+}
+
+async function serveIndex(res) {
+  const html = await fs.readFile(INDEX_FILE, 'utf8')
+  // no-store: signals are computed fresh per request and must never be cached.
+  res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' })
+  res.end(injectSignals(html))
+}
+
 async function serveStatic(p, res) {
   let rel = p === '/' ? '/index.html' : p
   let file = path.join(UI_DIR, rel)
   if (!file.startsWith(UI_DIR)) return notFound(res) // path traversal guard
   try {
+    if (file === INDEX_FILE) return await serveIndex(res)
     const data = await fs.readFile(file)
     res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' })
     res.end(data)
@@ -224,9 +274,7 @@ async function serveStatic(p, res) {
     // SPA fallback: unknown non-asset path -> index.html (no server routes leak)
     if (!path.extname(p)) {
       try {
-        const idx = await fs.readFile(path.join(UI_DIR, 'index.html'))
-        res.writeHead(200, { 'content-type': 'text/html' })
-        return res.end(idx)
+        return await serveIndex(res)
       } catch { /* fall through */ }
     }
     notFound(res)

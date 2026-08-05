@@ -232,6 +232,77 @@ test('a new session supersedes the prior active one for the same nickname', asyn
   assert.deepEqual((await s.getSession(first.sessionId)).map((m) => m.text), ['hi']) // transcript retained
 })
 
+test('admin login is recorded but never pollutes the inbox or archived listings', async () => {
+  const s = await tmpStore()
+  const t0 = 1_000_000
+  await s.createSession('sam', 'Sam', t0) // one real session, for contrast
+  await s.recordAdminLogin(t0 + 500)
+
+  assert.equal(s.getAdminLastLoginAt(), t0 + 500)
+  const active = s.listSessions()
+  assert.equal(active.length, 1)                 // no synthetic ghost row
+  assert.equal(active[0].guest, 'sam')
+  assert.equal(s.listArchived().length, 0)        // reserved key never shows up here either
+
+  await s.archive(active[0].sessionId)
+  assert.equal(s.listSessions().length, 0)
+  assert.equal(s.listArchived().length, 1)        // the real session, archived - not the admin key
+})
+
+test('admin login predates any real session and still leaves the inbox empty', async () => {
+  // The order that matters in practice: admin logs in once before any guest
+  // ever shows up. The reserved key must not be the sole entry that renders.
+  const s = await tmpStore()
+  await s.recordAdminLogin(1000)
+  assert.equal(s.listSessions().length, 0)
+  assert.equal(s.listArchived().length, 0)
+  assert.equal(s.getAdminLastLoginAt(), 1000)
+})
+
+test('resume lookup never considers the admin presence entry a candidate', async () => {
+  const s = await tmpStore()
+  const t0 = 1_000_000
+  await s.recordAdminLogin(t0)
+  // Nobody named "_admin" has ever been a real guest, but drive the lookup
+  // anyway to confirm the reserved key can never surface as a session.
+  assert.equal(s.activeSessionFor('_admin', t0 + 1), null)
+  assert.equal(await s.findSessionByAttachment('anything'), null)
+})
+
+test('store re-init from disk preserves the admin timestamp and still excludes it from listings', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'))
+  const t0 = 1_000_000
+  let s = await new FileStore(dir).init()
+  await s.createSession('sam', 'Sam', t0)
+  await s.recordAdminLogin(t0 + 500)
+
+  // Simulate a server restart: fresh FileStore instance reloading sessions.json.
+  s = await new FileStore(dir).init()
+  assert.equal(s.getAdminLastLoginAt(), t0 + 500) // survived the reload
+  assert.equal(s.listSessions().length, 1)        // exactly the real session
+  assert.equal(s.listSessions()[0].guest, 'sam')
+  assert.equal(s.listArchived().length, 0)
+})
+
+test('markAdminSeen advances the per-thread admin-seen marker; opening a thread clears its unopened state', async () => {
+  const s = await tmpStore()
+  const t0 = 1_000_000
+  const sess = await s.createSession('kim', 'Kim', t0)
+  await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, t0 + 1000) // lastGuestMsgAt = t0+1000
+
+  let m = s.getMeta(sess.sessionId)
+  assert.ok((m.lastGuestMsgAt ?? 0) > (m.adminSeenAt ?? 0)) // unopened: guest message admin hasn't seen
+
+  await s.markAdminSeen(sess.sessionId, t0 + 2000) // admin opens the thread
+  m = s.getMeta(sess.sessionId)
+  assert.ok(m.adminSeenAt >= m.lastGuestMsgAt) // unopened state cleared
+
+  // A later guest message re-opens the unopened state.
+  await s.append(sess.sessionId, { from: 'guest', text: 'you there?' }, t0 + 3000)
+  m = s.getMeta(sess.sessionId)
+  assert.ok(m.lastGuestMsgAt > m.adminSeenAt)
+})
+
 test('POST /api/auth reports resumed=false on create and resumed=true on resume (end-to-end)', async () => {
   await withServer(async (base) => {
     const code = computeCode()
