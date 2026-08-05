@@ -14,6 +14,9 @@ import { computeCode, RateLimiter } from './auth.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+const ADMIN_PW = 'test-admin-pw'
+const SIGNAL_NICK = 'sam'
+
 async function tmpStore() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'))
   return new FileStore(dir).init()
@@ -31,7 +34,14 @@ async function withServer(fn) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'server-data-'))
   const port = 20000 + Math.floor(Math.random() * 10000)
   const child = spawn(process.execPath, [path.join(__dirname, 'index.js')], {
-    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      DATA_DIR: dataDir,
+      // Pinned so signal tests don't depend on the caller's environment.
+      ADMIN_PASSWORD: ADMIN_PW,
+      SIGNAL_NICKNAME: SIGNAL_NICK,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const base = `http://localhost:${port}`
@@ -320,6 +330,123 @@ test('POST /api/auth reports resumed=false on create and resumed=true on resume 
     }).then((r) => r.json())
     assert.equal(second.resumed, true) // same nickname, still within the window -> resumed
     assert.equal(second.sessionId, first.sessionId) // the SAME session, not a new one
+  })
+})
+
+// --- signal read-tracking (end-to-end over real WebSockets) -----------------
+// These guard the "icons stayed green after a live chat" bug: the seen markers
+// used to advance only when someone ATTACHED to a thread, so a message read
+// live by someone already sitting there raised a signal nothing lowered.
+// Needs real sockets - the whole point is what "delivered to a live socket"
+// means, which the store cannot see.
+
+async function wsOpen(base, token) {
+  const { WebSocket } = await import('ws')
+  const ws = new WebSocket(base.replace('http', 'ws') + `/ws?token=${token}`)
+  await new Promise((res, rej) => { ws.on('open', res); ws.on('error', rej) })
+  return ws
+}
+const settle = () => new Promise((r) => setTimeout(r, 350))
+
+// Reads the injected signal bits the way a browser would: from the served HTML.
+async function signals(base) {
+  const html = await fetch(base + '/').then((r) => r.text())
+  return {
+    search: /name="x-a" content="true"/.test(html),
+    briefcase: /name="x-b" content="true"/.test(html),
+  }
+}
+
+const guestAuth = (base, nickname) => fetch(base + '/api/auth', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ nickname, code: computeCode() }),
+}).then((r) => r.json())
+
+const adminAuth = (base) => fetch(base + '/api/admin/auth', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ code: ADMIN_PW }),
+}).then((r) => r.json())
+
+test('signals stay clear through a live two-way chat, and after both close tabs', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const gws = await wsOpen(base, g.token)
+    const aws = await wsOpen(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId })) // admin is watching
+    await settle()
+
+    gws.send(JSON.stringify({ type: 'send', text: 'hey' }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'admin is looking at the thread, so nothing is unopened')
+
+    aws.send(JSON.stringify({ type: 'send', sessionId: g.sessionId, text: 'hi back' }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'guest is looking at the thread, so no mail is waiting')
+
+    gws.close(); aws.close()
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'closing tabs must not resurrect a signal for messages already read')
+  })
+})
+
+test('signals still fire when the other side is absent, and clear when it looks', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+
+    // Guest writes with no admin connected -> briefcase.
+    let gws = await wsOpen(base, g.token)
+    await settle()
+    gws.send(JSON.stringify({ type: 'send', text: 'you there?' }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: true })
+    gws.close()
+    await settle()
+
+    // Admin opens the thread -> briefcase clears.
+    const aws = await wsOpen(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+
+    // Admin replies with the guest gone -> search icon.
+    aws.send(JSON.stringify({ type: 'send', sessionId: g.sessionId, text: 'here now' }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: true, briefcase: false })
+
+    // Guest reconnects and sees it -> search clears.
+    gws = await wsOpen(base, g.token)
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+    gws.close(); aws.close()
+  })
+})
+
+test('a connected admin watching another thread has NOT seen this one', async () => {
+  await withServer(async (base) => {
+    const sam = await guestAuth(base, SIGNAL_NICK)
+    const zoe = await guestAuth(base, 'zoe')
+    const a = await adminAuth(base)
+    const aws = await wsOpen(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'open', sessionId: zoe.sessionId })) // elsewhere
+    await settle()
+
+    const gws = await wsOpen(base, sam.token)
+    await settle()
+    gws.send(JSON.stringify({ type: 'send', text: 'over here!' }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: true },
+      'admin is connected but not looking at this thread, so it is unopened')
+    gws.close(); aws.close()
   })
 })
 

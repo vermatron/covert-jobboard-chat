@@ -72,6 +72,33 @@ function bindGuest(ws, sessionId) {
   ws.on('close', () => guestSockets.get(sessionId)?.delete(ws))
 }
 
+// --- "seen" at delivery time, not at attach time ----------------------------
+// The seen markers used to advance only when someone ATTACHED to a thread
+// (guest socket connect, admin clicking a thread). So a message delivered to
+// someone already sitting in the conversation raised a signal that nothing
+// then lowered: both people read it live, and the icon stayed green until one
+// of them detached and came back. Hence "it works fine if one is offline" -
+// that's the only case where arrival and being-seen coincided.
+//
+// A message delivered to a socket that is open AND looking at this thread has
+// been seen. These two predicates are what "looking at it" means here; the
+// 2-minute away timer is what makes an open socket a fair proxy for presence
+// (an idle or blurred client is disconnected, not sitting there unread).
+function guestIsLive(sessionId) {
+  for (const ws of guestSockets.get(sessionId) || []) if (ws.readyState === ws.OPEN) return true
+  return false
+}
+
+// Admin sockets are global (the admin is the hub for every thread), so being
+// connected is not enough - the admin must have THIS thread open. Tracked per
+// socket, set when they open a thread.
+function adminIsWatching(sessionId) {
+  for (const ws of adminSockets) {
+    if (ws.readyState === ws.OPEN && ws.openSessionId === sessionId) return true
+  }
+  return false
+}
+
 wss.on('connection', (ws, req, auth) => {
   if (auth.role === 'admin') {
     adminSockets.add(ws)
@@ -81,10 +108,14 @@ wss.on('connection', (ws, req, auth) => {
       if (m.type === 'inbox') {
         ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
       } else if (m.type === 'open') {
+        ws.openSessionId = m.sessionId // this socket is now watching this thread
         await store.markAdminSeen(m.sessionId, Date.now())
         ws.send(JSON.stringify({ type: 'history', sessionId: m.sessionId, messages: await store.getSession(m.sessionId) }))
       } else if (m.type === 'send') {
         const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments: m.attachments }, Date.now())
+        // A guest sitting in the thread reads this the moment it lands, so the
+        // search icon must not claim it is waiting for them.
+        if (guestIsLive(m.sessionId)) await store.markGuestSeen(m.sessionId, Date.now())
         sendTo(guestSockets.get(m.sessionId), { type: 'message', message: rec })
         sendTo(adminSockets, { type: 'message', message: rec }) // sync other admin tabs
       } else if (m.type === 'archive-attachment') {
@@ -135,6 +166,10 @@ wss.on('connection', (ws, req, auth) => {
     const m = JSON.parse(raw)
     if (m.type === 'send') {
       const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments: m.attachments }, Date.now())
+      // Only if the admin has THIS thread open - a connected admin looking at
+      // someone else's thread has not seen this, and the briefcase should stay
+      // green for them.
+      if (adminIsWatching(sessionId)) await store.markAdminSeen(sessionId, Date.now())
       sendTo(guestSockets.get(sessionId), { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() }) // unread bump
