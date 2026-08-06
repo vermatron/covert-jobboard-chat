@@ -7,7 +7,7 @@ import path from 'node:path'
 import { promises as fs, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
-import { FileStore } from './store.js'
+import { FileStore, REACTIONS } from './store.js'
 import { BlobStore, TooLarge, BadType } from './blobs.js'
 import {
   computeCode, adminPassword, RateLimiter, TokenStore,
@@ -17,6 +17,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PORT = process.env.PORT || 8080
 const UI_DIR = path.join(__dirname, '..', 'secret-keeper-ui', 'dist')
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data')
+
+// The one guest the unread signals watch for. Server-side only - never sent
+// to the browser. Compared case-insensitively against the lowercased `guest`
+// field the store already keys sessions by.
+const SIGNAL_NICKNAME = (process.env.SIGNAL_NICKNAME || 'friend').toLowerCase()
 
 const store = await new FileStore(DATA_DIR).init()
 const blobs = await new BlobStore(DATA_DIR).init()
@@ -67,6 +72,33 @@ function bindGuest(ws, sessionId) {
   ws.on('close', () => guestSockets.get(sessionId)?.delete(ws))
 }
 
+// --- "seen" at delivery time, not at attach time ----------------------------
+// The seen markers used to advance only when someone ATTACHED to a thread
+// (guest socket connect, admin clicking a thread). So a message delivered to
+// someone already sitting in the conversation raised a signal that nothing
+// then lowered: both people read it live, and the icon stayed green until one
+// of them detached and came back. Hence "it works fine if one is offline" -
+// that's the only case where arrival and being-seen coincided.
+//
+// A message delivered to a socket that is open AND looking at this thread has
+// been seen. These two predicates are what "looking at it" means here; the
+// 2-minute away timer is what makes an open socket a fair proxy for presence
+// (an idle or blurred client is disconnected, not sitting there unread).
+function guestIsLive(sessionId) {
+  for (const ws of guestSockets.get(sessionId) || []) if (ws.readyState === ws.OPEN) return true
+  return false
+}
+
+// Admin sockets are global (the admin is the hub for every thread), so being
+// connected is not enough - the admin must have THIS thread open. Tracked per
+// socket, set when they open a thread.
+function adminIsWatching(sessionId) {
+  for (const ws of adminSockets) {
+    if (ws.readyState === ws.OPEN && ws.openSessionId === sessionId) return true
+  }
+  return false
+}
+
 wss.on('connection', (ws, req, auth) => {
   if (auth.role === 'admin') {
     adminSockets.add(ws)
@@ -76,9 +108,14 @@ wss.on('connection', (ws, req, auth) => {
       if (m.type === 'inbox') {
         ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
       } else if (m.type === 'open') {
+        ws.openSessionId = m.sessionId // this socket is now watching this thread
+        await store.markAdminSeen(m.sessionId, Date.now())
         ws.send(JSON.stringify({ type: 'history', sessionId: m.sessionId, messages: await store.getSession(m.sessionId) }))
       } else if (m.type === 'send') {
         const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments: m.attachments }, Date.now())
+        // A guest sitting in the thread reads this the moment it lands, so the
+        // search icon must not claim it is waiting for them.
+        if (guestIsLive(m.sessionId)) await store.markGuestSeen(m.sessionId, Date.now())
         sendTo(guestSockets.get(m.sessionId), { type: 'message', message: rec })
         sendTo(adminSockets, { type: 'message', message: rec }) // sync other admin tabs
       } else if (m.type === 'archive-attachment') {
@@ -88,6 +125,15 @@ wss.on('connection', (ws, req, auth) => {
         const messages = await store.getSession(m.sessionId)
         const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
         sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt })
+        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages })
+      } else if (m.type === 'react') {
+        // Admin sends an explicit sessionId (it's the hub for every thread).
+        // Reject anything outside the fixed six before touching the store.
+        if (!REACTIONS.has(m.emoji)) return
+        await store.reactToMessage(m.sessionId, m.messageId, 'admin', m.emoji, Date.now())
+        const messages = await store.getSession(m.sessionId)
+        const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
+        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
         sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages })
       } else if (m.type === 'new') {
         // Admin starts a chat with a not-yet-present user by nickname. When that
@@ -120,6 +166,10 @@ wss.on('connection', (ws, req, auth) => {
     const m = JSON.parse(raw)
     if (m.type === 'send') {
       const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments: m.attachments }, Date.now())
+      // Only if the admin has THIS thread open - a connected admin looking at
+      // someone else's thread has not seen this, and the briefcase should stay
+      // green for them.
+      if (adminIsWatching(sessionId)) await store.markAdminSeen(sessionId, Date.now())
       sendTo(guestSockets.get(sessionId), { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() }) // unread bump
@@ -128,15 +178,31 @@ wss.on('connection', (ws, req, auth) => {
       await store.archiveAttachment(sessionId, m.attachId, 'guest', Date.now())
       const messages = await store.getSession(sessionId)
       const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
-      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt })
+      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
+      sendTo(adminSockets, { type: 'history', sessionId, messages })
+    } else if (m.type === 'react') {
+      // sessionId comes from the guest's own auth token (bound at connection),
+      // NEVER from the client payload - a guest must not be able to react in
+      // someone else's thread. m.sessionId, if present, is ignored.
+      if (!REACTIONS.has(m.emoji)) return
+      await store.reactToMessage(sessionId, m.messageId, 'guest', m.emoji, Date.now())
+      const messages = await store.getSession(sessionId)
+      const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
+      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
       sendTo(adminSockets, { type: 'history', sessionId, messages })
     }
   })
   // Load history + the guest's prior "seen" marker (for the unread divider),
-  // then advance the marker to now.
-  Promise.all([store.getSession(sessionId), store.markGuestSeen(sessionId, Date.now())])
-    .then(([messages, seenAt]) =>
-      ws.send(JSON.stringify({ type: 'history', sessionId, messages, seenAt })))
+  // advance the marker to now, and touch presence so the activity clock
+  // reflects "someone connected", not just "someone typed". adminLastLoginAt
+  // rides along on the same payload rather than a new message type - it's
+  // the admin's last LOGIN time, not derived from messages.
+  Promise.all([
+    store.getSession(sessionId),
+    store.markGuestSeen(sessionId, Date.now()),
+    store.touch(sessionId, Date.now()),
+  ]).then(([messages, seenAt]) =>
+    ws.send(JSON.stringify({ type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })))
 })
 
 // --- HTTP -------------------------------------------------------------------
@@ -151,9 +217,11 @@ const server = http.createServer(async (req, res) => {
     if (!nickname || code !== computeCode()) return notFound(res) // anti-enumeration
     const guest = String(nickname).trim().toLowerCase()
     let session = store.activeSessionFor(guest, Date.now())
-    if (!session) session = await store.createSession(guest, String(nickname).trim(), Date.now())
+    const resumed = !!session
+    if (session) await store.touch(session.sessionId, Date.now()) // presence keeps the window alive
+    else session = await store.createSession(guest, String(nickname).trim(), Date.now())
     const token = tokens.issue({ role: 'guest', guest, nickname, sessionId: session.sessionId })
-    return json(res, 200, { token, sessionId: session.sessionId, resumed: true })
+    return json(res, 200, { token, sessionId: session.sessionId, resumed })
   }
 
   // Explicit "start new session" (guest chose it despite an active one existing).
@@ -171,6 +239,7 @@ const server = http.createServer(async (req, res) => {
     if (!limiter.allow(clientKey(req))) return notFound(res)
     const { code } = await readBody(req)
     if (code !== adminPassword()) return notFound(res)
+    await store.recordAdminLogin(Date.now()) // guest-side last-seen is derived from this
     return json(res, 200, { token: tokens.issue({ role: 'admin' }) })
   }
 
@@ -206,11 +275,52 @@ const server = http.createServer(async (req, res) => {
   return serveStatic(p, res)
 })
 
+const INDEX_FILE = path.join(UI_DIR, 'index.html')
+
+// Bit A: the designated guest has admin messages newer than that guest's
+// last-seen marker, in a non-archived thread. Bit B: any non-archived thread
+// has guest messages newer than the admin's last-seen marker for it. Both are
+// global (nobody is authenticated at page load) and identical for everyone.
+function computeSignals() {
+  let mailWaiting = false   // -> search icon
+  let unopened = false      // -> briefcase icon
+  for (const m of store.listSessions()) { // listSessions already excludes archived
+    if (m.guest === SIGNAL_NICKNAME) {
+      const lastAdmin = m.lastAdminMsgAt ?? 0
+      const lastSeen = m.guestSeenAt ?? m.createdAt ?? 0
+      if (lastAdmin > lastSeen) mailWaiting = true
+    }
+    const lastGuest = m.lastGuestMsgAt ?? 0
+    const lastAdminSeen = m.adminSeenAt ?? 0
+    if (lastGuest > lastAdminSeen) unopened = true
+  }
+  return { mailWaiting, unopened }
+}
+
+// Opaque boolean meta tags, no nickname/count/identifier - see design.md
+// "Serve-time injection vs an endpoint". Fails open: if the marker below is
+// absent from a rebuilt index.html, the replace is a no-op and the page
+// serves exactly as built, icons in their normal colors.
+const SIGNAL_MARKER = '</head>'
+function injectSignals(html) {
+  const { mailWaiting, unopened } = computeSignals()
+  const tags = `<meta name="x-a" content="${mailWaiting}"><meta name="x-b" content="${unopened}"></head>`
+  return html.includes(SIGNAL_MARKER) ? html.replace(SIGNAL_MARKER, tags) : html
+}
+
+async function serveIndex(res) {
+  const html = await fs.readFile(INDEX_FILE, 'utf8')
+  // no-store: signals are computed fresh per request and must never be cached.
+  res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' })
+  res.end(injectSignals(html))
+}
+
 async function serveStatic(p, res) {
   let rel = p === '/' ? '/index.html' : p
   let file = path.join(UI_DIR, rel)
   if (!file.startsWith(UI_DIR)) return notFound(res) // path traversal guard
   try {
+    if (file === INDEX_FILE) return await serveIndex(res)
     const data = await fs.readFile(file)
     res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' })
     res.end(data)
@@ -218,9 +328,7 @@ async function serveStatic(p, res) {
     // SPA fallback: unknown non-asset path -> index.html (no server routes leak)
     if (!path.extname(p)) {
       try {
-        const idx = await fs.readFile(path.join(UI_DIR, 'index.html'))
-        res.writeHead(200, { 'content-type': 'text/html' })
-        return res.end(idx)
+        return await serveIndex(res)
       } catch { /* fall through */ }
     }
     notFound(res)

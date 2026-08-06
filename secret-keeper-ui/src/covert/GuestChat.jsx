@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
+import { ReactionBar } from './reactions.jsx'
+import { fmt, roundToQuarterHour } from './time.js'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
 // server session (previous ones are not loaded, per the 60-min rule).
@@ -8,11 +10,16 @@ export default function GuestChat({ session, setSession, onLock }) {
   const [messages, setMessages] = useState([])
   const [text, setText] = useState('')
   const [seenAt, setSeenAt] = useState(0) // guest's prior "last seen" ts
+  const [adminLastLoginAt, setAdminLastLoginAt] = useState(null) // null = never recorded
   const fileRef = useRef(null)
   const endRef = useRef(null)
 
   const onEvent = useCallback((ev) => {
-    if (ev.type === 'history') { setMessages(ev.messages); setSeenAt(ev.seenAt ?? 0) }
+    if (ev.type === 'history') {
+      setMessages(ev.messages)
+      setSeenAt(ev.seenAt ?? 0)
+      if (ev.adminLastLoginAt) setAdminLastLoginAt(ev.adminLastLoginAt)
+    }
     else if (ev.type === 'message') setMessages((m) => [...m, ev.message])
     else if (ev.type === 'archived') onLock() // admin archived: drop to cover site
   }, [onLock])
@@ -40,6 +47,7 @@ export default function GuestChat({ session, setSession, onLock }) {
   }
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', attachId })
+  const react = (messageId, emoji) => send({ type: 'react', messageId, emoji })
 
   async function newSession() {
     const res = await fetch('/api/session/new', {
@@ -57,7 +65,10 @@ export default function GuestChat({ session, setSession, onLock }) {
       <header className="flex items-center justify-between border-b border-white/10 px-4 py-3">
         <div>
           <p className="font-semibold">{session.nickname}</p>
-          <p className="text-xs text-white/40">{ready ? 'connected' : 'connecting…'}</p>
+          <p className="text-xs text-white/40">
+            {ready ? 'connected' : 'connecting…'}
+            {adminLastLoginAt && <span> · {fmt(roundToQuarterHour(adminLastLoginAt))}</span>}
+          </p>
         </div>
         <div className="flex gap-2">
           <button onClick={newSession} className="rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20">New session</button>
@@ -79,6 +90,15 @@ export default function GuestChat({ session, setSession, onLock }) {
               <div className={`max-w-[75%] rounded-2xl px-4 py-2 ${m.from === 'guest' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
                 {m.text}
                 <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} />
+                {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
+                    darker on own messages and lighter on the dark bubble. */}
+                <p className={`mt-0.5 text-[10px] ${m.from === 'guest' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
+                <ReactionBar
+                  reactions={m.reactions}
+                  self="guest"
+                  own={m.from === 'guest'}
+                  onReact={(emoji) => react(m.id, emoji)}
+                />
               </div>
             </div>
           </div>

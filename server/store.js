@@ -17,6 +17,21 @@ import crypto from 'node:crypto'
 const SIXTY_MIN = 60 * 60 * 1000
 const TWO_DAYS = 2 * 24 * 60 * 60 * 1000 // unread threads stay resumable this long
 
+// Reserved key for admin presence state inside the flat sessionId -> meta
+// map. sessionIds are crypto.randomUUID() and never start with '_', so this
+// can never collide with a real session. Every session-iterating method
+// below MUST go through _sessions()/_sessionIds() rather than
+// Object.values(this.meta)/Object.keys(this.meta) directly, or this entry
+// would pass the `!m.archived` filter and render as a blank-nickname ghost
+// row in the admin's own inbox.
+const ADMIN_KEY = '_admin'
+
+// The fixed six reactions. A private 1:1 chat between friends, so the set
+// leans everyday and universal rather than expressive: a like, a love, a
+// laugh, a surprise, a sad, and a thanks/ack nod. Exported so tests (and any
+// future UI code) reference this set instead of hardcoding a second copy.
+export const REACTIONS = new Set(['👍', '❤️', '😂', '😮', '😢', '🙏'])
+
 export class FileStore {
   constructor(dataDir) {
     this.dir = dataDir
@@ -47,6 +62,19 @@ export class FileStore {
     return fs.writeFile(this.metaPath, JSON.stringify(this.meta, null, 2))
   }
 
+  // Every entry in `this.meta` except the reserved admin key. All
+  // session-iterating code must go through these two, never Object.values/
+  // Object.keys(this.meta) directly - see the ADMIN_KEY comment above.
+  _sessions() {
+    return Object.entries(this.meta)
+      .filter(([id]) => id !== ADMIN_KEY)
+      .map(([, m]) => m)
+  }
+
+  _sessionIds() {
+    return Object.keys(this.meta).filter((id) => id !== ADMIN_KEY)
+  }
+
   _file(sessionId) {
     return path.join(this.dir, `${sessionId}.jsonl`)
   }
@@ -54,6 +82,13 @@ export class FileStore {
   async createSession(guest, nickname, now) {
     const sessionId = crypto.randomUUID()
     return this._serialize(async () => {
+      // A nickname keeps exactly one active session. Superseding here (rather
+      // than in each caller) covers every path that can create a session -
+      // explicit "new session", auth with nothing resumable, and admin
+      // starting a thread - without duplicating the archive step three times.
+      for (const m of this._sessions()) {
+        if (m.guest === guest && !m.archived) m.archived = true // retained, just hidden
+      }
       this.meta[sessionId] = {
         sessionId, guest, nickname,
         createdAt: now, lastActivityAt: now, guestSeenAt: now, archived: false,
@@ -61,6 +96,33 @@ export class FileStore {
       await this._saveMeta()
       return this.meta[sessionId]
     })
+  }
+
+  // Presence (guest auth resume, WS connect) advances the activity clock
+  // without a message being sent. No-op on an unknown session, and on an
+  // archived one - an archived thread must not come back to life just
+  // because someone connects to it.
+  touch(sessionId, now) {
+    return this._serialize(async () => {
+      const m = this.meta[sessionId]
+      if (!m || m.archived) return
+      m.lastActivityAt = now
+      await this._saveMeta()
+    })
+  }
+
+  // Admin's last successful login, recorded under the reserved key so it can
+  // never be mistaken for a session (see ADMIN_KEY above). Login time, not
+  // last-message time - the user's call, not a max() of the two.
+  recordAdminLogin(now) {
+    return this._serialize(async () => {
+      this.meta[ADMIN_KEY] = { adminLastLoginAt: now }
+      await this._saveMeta()
+    })
+  }
+
+  getAdminLastLoginAt() {
+    return this.meta[ADMIN_KEY]?.adminLastLoginAt ?? null
   }
 
   // A session is resumable if it's within the normal 60-min window, OR it has
@@ -76,7 +138,7 @@ export class FileStore {
   // Newest resumable session for a guest; null otherwise (caller offers a new one).
   activeSessionFor(guest, now) {
     let best = null
-    for (const m of Object.values(this.meta)) {
+    for (const m of this._sessions()) {
       if (m.guest !== guest || !this._resumable(m, now)) continue
       if (!best || m.lastActivityAt > best.lastActivityAt) best = m
     }
@@ -98,6 +160,7 @@ export class FileStore {
       await fs.appendFile(this._file(sessionId), JSON.stringify(record) + '\n')
       m.lastActivityAt = now
       if (msg.from === 'admin') m.lastAdminMsgAt = now // tracks unread-for-guest
+      else m.lastGuestMsgAt = now // mirror field: tracks unread-for-admin
       await this._saveMeta()
       return record
     })
@@ -110,21 +173,48 @@ export class FileStore {
     } catch {
       return []
     }
-    const rows = raw.split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    // Drop rows that don't parse instead of throwing away the whole transcript.
+    // Fail-safe: communication is the priority, so one corrupt line costs that
+    // line and nothing else.
+    const rows = []
+    for (const line of raw.split('\n')) {
+      if (!line) continue
+      try { rows.push(JSON.parse(line)) } catch { /* unreadable row, skip it */ }
+    }
     // Fold attachment tombstones: newest attach-archive/attach-restore per
     // attachId wins. Tombstones are control rows, not messages, so drop them
     // from the returned list after applying their effect to the refs.
     const archived = new Map() // attachId -> boolean (true if archived)
+    // Fold reactions the same way: newest 'react' record per (messageId,
+    // actor) wins. A malformed record (missing fields, bad emoji, unknown
+    // actor) is skipped outright - it must never throw or touch a message.
+    // Orphaned records (messageId not present) simply never match anything
+    // below, since we only apply reactions while mapping known message ids.
+    const reactions = new Map() // messageId -> Map(actor -> emoji|null)
     for (const r of rows) {
       if (r.type === 'attach-archive') archived.set(r.attachId, true)
       else if (r.type === 'attach-restore') archived.set(r.attachId, false)
+      else if (r.type === 'react') {
+        if (!r.messageId || (r.actor !== 'guest' && r.actor !== 'admin')) continue
+        if (r.emoji !== null && !REACTIONS.has(r.emoji)) continue // bad emoji, ignore
+        if (!reactions.has(r.messageId)) reactions.set(r.messageId, new Map())
+        reactions.get(r.messageId).set(r.actor, r.emoji) // newest wins (rows are in order)
+      }
     }
     return rows
-      .filter((r) => r.type !== 'attach-archive' && r.type !== 'attach-restore')
+      // A message row has an id; anything else is either a known control row or
+      // junk. Requiring the id (rather than blacklisting control types) means a
+      // future control type, or a truncated write, can't leak in as a phantom
+      // blank message.
+      .filter((r) => r && r.id && r.type !== 'attach-archive' && r.type !== 'attach-restore' && r.type !== 'react')
       .map((r) => {
-        if (!r.attachments?.length) return r
+        const byActor = reactions.get(r.id)
+        const withReactions = byActor
+          ? { ...r, reactions: Object.fromEntries([...byActor].filter(([, e]) => e !== null)) }
+          : r
+        if (!r.attachments?.length) return withReactions
         return {
-          ...r,
+          ...withReactions,
           attachments: r.attachments.map((a) =>
             archived.has(a.id) ? { ...a, archived: archived.get(a.id) } : a),
         }
@@ -145,10 +235,36 @@ export class FileStore {
         JSON.stringify({ type: 'attach-restore', attachId, ts: now }) + '\n'))
   }
 
+  // Append-only reaction control record, same pattern as the attachment
+  // tombstones above. The toggle/replace decision is made here (inside the
+  // serialized write, reading the current fold before appending) rather than
+  // trusted from the client - mirrors how createSession decides superseding
+  // itself instead of leaning on the caller. Returns the emoji that ends up
+  // applied (null if this click toggled the actor's reaction off), or null
+  // without writing anything if the emoji is outside the fixed six.
+  //
+  // Deliberately does NOT touch this.meta: a reaction is not presence and
+  // must not bump lastActivityAt/lastGuestMsgAt/lastAdminMsgAt or affect the
+  // unread signals or session resumability (see design.md fail-safe posture).
+  reactToMessage(sessionId, messageId, actor, emoji, now) {
+    if (!REACTIONS.has(emoji)) return Promise.resolve(null) // reject: not one of the six
+    if (actor !== 'guest' && actor !== 'admin') return Promise.resolve(null)
+    return this._serialize(async () => {
+      const messages = await this.getSession(sessionId)
+      const msg = messages.find((m) => m.id === messageId)
+      if (!msg) return null // nothing to react to; don't bother writing a dead record
+      const prev = msg.reactions?.[actor] ?? null
+      const next = prev === emoji ? null : emoji // same emoji again -> toggle off
+      await fs.appendFile(this._file(sessionId),
+        JSON.stringify({ type: 'react', messageId, actor, emoji: next, ts: now }) + '\n')
+      return next
+    })
+  }
+
   // The CLI restore only knows an attachId. Scan sessions' JSONL for the record
   // that carries an attachment with that ref id, return its sessionId.
   async findSessionByAttachment(attachId) {
-    for (const sessionId of Object.keys(this.meta)) {
+    for (const sessionId of this._sessionIds()) {
       const msgs = await this.getSession(sessionId)
       if (msgs.some((m) => m.attachments?.some((a) => a.id === attachId))) return sessionId
     }
@@ -168,10 +284,23 @@ export class FileStore {
     })
   }
 
+  // Advance the admin's "seen" marker for one thread to now. Nothing tracked
+  // admin-side read state before this; it exists so the briefcase signal can
+  // tell "guest sent something" apart from "guest sent something and the
+  // admin hasn't opened the thread since".
+  markAdminSeen(sessionId, now) {
+    return this._serialize(async () => {
+      const m = this.meta[sessionId]
+      if (!m) return
+      m.adminSeenAt = now
+      await this._saveMeta()
+    })
+  }
+
   // Admin inbox: all sessions (optionally one guest's), newest first,
   // archived excluded from active listing.
   listSessions(guest) {
-    return Object.values(this.meta)
+    return this._sessions()
       .filter((m) => !m.archived && (!guest || m.guest === guest))
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
   }
@@ -188,7 +317,7 @@ export class FileStore {
 
   // Archived sessions, newest first — for the restore CLI.
   listArchived(guest) {
-    return Object.values(this.meta)
+    return this._sessions()
       .filter((m) => m.archived && (!guest || m.guest === guest))
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
   }
