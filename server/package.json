@@ -7,6 +7,7 @@
     "start": "node index.js",
     "codes": "node -e \"import('./auth.js').then(a=>{console.log('guest code:',a.computeCode(),'(day*month+year)');console.log('admin password:',a.adminPassword())})\"",
     "chats": "node admin-cli.js",
+    "gifs": "node gif-cli.js",
     "test": "node --test"
   },
   "dependencies": {

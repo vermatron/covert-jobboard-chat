@@ -106,16 +106,28 @@ from disk.
 ## Attachments (images & gifs)
 
 Both guest and admin can attach images with the **📎** button in the composer.
-A gif is just an image file, so "send a gif" means uploading a `.gif` you have -
-there is **no catalog search** (Giphy/Tenor), on purpose: search would need an
-API key and phone home, breaking the self-contained/offline posture.
+A gif is just an image file, so uploading a `.gif` you have always works - and
+gifs sent that way join the local **gif catalogue** below, so nobody has to
+upload the same reaction twice. There is still no Giphy/Tenor search, on purpose:
+that would need an API key and phone home, breaking the self-contained posture.
 
 - Allowed types: `png`, `jpeg`, `gif`, `webp`. Max **10 MB** per file.
 - Bytes are stored locally in `server/data/blobs/` (already gitignored, never
   committed). The chat transcript stores only a reference, not the bytes.
+- Blobs are **content-addressed and deduplicated**: the filename is the sha256
+  of the bytes, so the same gif sent ten times is one file on disk. A reference
+  therefore carries two ids - a per-send `id` (what 🗑 acts on) and a shared
+  `blobId` (the bytes). This is what keeps a crowd-sourced catalogue from
+  growing a copy per send.
 - **Delete = archive**: either side can tap **🗑** on any attachment. It turns
   into a "removed" placeholder for everyone, but the blob is **never deleted
-  from disk** - same retention rule as archived chats.
+  from disk** - same retention rule as archived chats. Because one blob can now
+  back many sends, archiving a send never touches bytes another send is still
+  using.
+- Long-press "Save image" is suppressed on the full-screen viewer. Treat it as a
+  **deterrent, not a control**: a screenshot still works, and so does opening
+  devtools. It's there so a resting thumb doesn't quietly drop a gif into the
+  phone's camera roll.
 
 Restore a deleted attachment (command-line only, like chat restore):
 
@@ -123,6 +135,115 @@ Restore a deleted attachment (command-line only, like chat restore):
 cd server
 npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see it
 ```
+
+## Gif catalogue
+
+The chat keeps its own gif catalogue: files on the Pi, no external API, no key,
+no egress. Any gif sent through the chat joins it, so the collection is
+crowd-sourced by whoever is using the thing. Tap **GIF** next to 📎 to browse and
+send one - picking from the catalogue sends a reference, so it costs no upload
+and no second copy on disk.
+
+Two sets, and they differ by **provenance, not secrecy**:
+
+| Set | Who writes it | Who sees it |
+| --- | --- | --- |
+| `general` | anyone - every gif sent joins it | everyone, always |
+| `curated` | admin only (composer tab, or the CLI) | the admin, plus a guest whose thread has it switched on |
+
+**`curated` is not hidden and not access-controlled.** Say that plainly, because
+the name invites the opposite reading. It's a second shelf the admin fills and
+switches on when they want it, and that's all. Specifically:
+
+- Both sets live in the same flat `blobs/` bag. A curated gif isn't
+  distinguishable on disk from any other attachment, and set membership is a
+  field in `gifs.jsonl`, never a directory.
+- `/api/blob/<id>` is token-gated but **not set-scoped**. Any authenticated
+  client that learns a `blobId` can fetch those bytes. Sets scope the *picker
+  and the send path*, not the bytes.
+- The catalogue is **global, not per-thread**. A gif one guest sends is offered
+  to the next one. That's what crowd-sourcing costs, and it was accepted
+  deliberately: if you wouldn't want it seen by another guest, don't send it.
+
+Curated *writes* are admin-only server-side: a guest's contribution files to
+`general` whatever their client claims. Only `image/gif` is catalogued at all -
+a photo someone sent must never turn up in another guest's picker.
+
+### Switching curated on for a thread
+
+The admin's thread header has a **Curated on/off** toggle. It applies to **that
+one thread**, takes effect live (the guest's extra tab appears and disappears
+with no reload), and is refused from a guest socket - there is no guest-side
+control, and the server has no code path for one.
+
+It's **not a third clock** (see "Two clocks, and they are unrelated" above). It
+isn't time-based at all - just a flag on the thread's metadata. So:
+
+- it holds straight through the 2-minute away timer and every re-auth, because
+  those hand you back the *same* thread;
+- it survives a server restart, since it sits on disk with the rest of the
+  session metadata;
+- it **dies with the thread**. "New session" or **Archive chat** ends it, because
+  a nickname has exactly one live thread and the flag stayed with the old one.
+  No expiry timer, no cleanup step, nothing to remember to switch off.
+
+Scoping is enforced on read *and* on write. A guest whose thread is off doesn't
+receive the curated set at all - the key is absent from the payload rather than
+present and empty, so their picker shows no seam - and a modified client that
+sends a curated `gifId` anyway is refused server-side.
+
+### Seeding a set (CLI)
+
+Bulk curation is command-line only, like chat restore. Copy a folder of gifs onto
+the Pi and point the importer at it; the files can live anywhere, since the
+importer files them by record, not by moving them into a set directory.
+
+```bash
+cd server
+npm run gifs -- list [set]                    # gifId, set, size, tags
+npm run gifs -- import ./drop --set=curated   # hash, store and register a folder
+npm run gifs -- move <gifId> curated          # move between sets
+npm run gifs -- retire <gifId>                # withdraw from the picker
+```
+
+Mind the `--` and the `--set=` form: `npm run` swallows a bare `--set curated`.
+Called directly (`node gif-cli.js import ./drop --set curated`) either form
+works.
+
+`import` is idempotent on bytes - re-running it writes no second file and no
+second catalogue entry. Disallowed types and oversize files are skipped and
+listed at the end. `retire` hides a gif from the picker and **keeps the bytes**:
+every past send of it still renders, the same retain-never-delete rule as
+everywhere else. The running server folds `gifs.jsonl` on every read, so
+`move`/`retire` need no restart - reconnect the chat to refresh a picker that is
+already open.
+
+Keyword search is designed for but not built: every entry carries a `tags` array,
+the fold already understands a `gif-retag` record, and the picker holds the search
+box's slot open. See "Not yet".
+
+## Full-screen media (curated threads only)
+
+While curated is on for a thread, tapping a photo or gif in **that** thread opens
+it full screen. With curated off, images aren't tappable at all - the markup is
+exactly what it was before this existed, no cursor change and no aria label.
+
+It's an **in-page overlay**, deliberately not the platform full-screen API and
+not a new tab:
+
+- The **URL never changes** - no new path, no `#hash`, no `window.open`. Not
+  navigating is the entire point (see "Not yet" on links below).
+- It fires **no request**: the overlay reuses the same `/api/blob/...` source the
+  thumbnail already loaded.
+- No download link, and long-press save is suppressed (deterrent only, as above).
+- Close it with the ✕, the Escape key, or a tap on the backdrop.
+
+**A long watch will still lock you out, and that's intended.** The viewer doesn't
+suppress the idle timer and doesn't ping to keep the session alive. Watch a gif
+loop for two minutes without touching anything and the client locks exactly as it
+would anywhere else: viewer and chat close together, and you're back on the job
+board. The idle timer is the primary deniability control, and a media viewer
+isn't a good enough reason to poke a hole in it.
 
 ## Reactions
 
@@ -148,8 +269,15 @@ alive, or a signal raised, by tapping an emoji.
 
 ```bash
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
-                        # 60-min window, blob guard, attachment/reaction tombstone fold
+                        # 60-min window, blob guard + dedup, attachment/reaction
+                        # tombstone fold, gif catalogue fold, curated scoping
 ```
+
+The curated scoping tests drive the real server over real WebSockets, because
+which sets a caller may see depends on their token, not on any one module. The
+full-screen viewer has no server surface and this repo has no UI harness, so it's
+verified by hand - the walkthrough is a skipped test in `server/test.js`, next to
+everything else that gets checked.
 
 ## Deploy on the Pi (and the one real security control)
 
@@ -220,5 +348,16 @@ from the page, which trips the 2-minute away timer, closes the overlay, and
 discards the token. A feature whose main effect is to end your session isn't
 worth it. URLs still send and receive fine as plain text - copy and paste.
 
-Also: gif catalog search (needs an API key + egress; upload covers gifs today),
-duress passcode, time-window availability, and the SQLite backend.
+The full-screen viewer is the counter-example that proves the rule. Media *can*
+be opened full screen precisely because doing so never navigates: it's a React
+overlay in the same page, the URL is untouched, and closing it leaves you exactly
+where you were. Anything that can be built without leaving the page is fair game;
+anything that leaves the page ends the session.
+
+**Gif catalogue search.** The one gif gap left. Tags are already on every entry
+and the picker already reserves the search box's slot, so this is local work over
+`gifs.jsonl` - not blocked on an API key or any egress, unlike the Giphy/Tenor
+search that was ruled out. When it lands it must be scoped to the sets the caller
+can already see, and must never report that matches exist in a set they cannot.
+
+Also: duress passcode, time-window availability, and the SQLite backend.

@@ -1,15 +1,18 @@
 // Self-checks for the non-trivial logic: store ordering/archive, code
-// determinism, rate limiting, and the 60-min session window.
+// determinism, rate limiting, the 60-min session window, and the gif
+// catalogue's fold plus its set scoping.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { FileStore, SIXTY_MIN, REACTIONS } from './store.js'
 import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
+import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { computeCode, RateLimiter } from './auth.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -25,6 +28,11 @@ async function tmpStore() {
 async function tmpBlobs() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'blobs-'))
   return new BlobStore(dir).init()
+}
+
+async function tmpCatalogue() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gifs-'))
+  return new GifCatalogue(dir).init()
 }
 
 // Boot the real server as a child process (the way a browser actually talks
@@ -50,7 +58,10 @@ async function withServer(fn) {
     for (let i = 0; i < 50; i++) {
       try { await fetch(base + '/'); break } catch { await new Promise((r) => setTimeout(r, 100)) }
     }
-    await fn(base)
+    // dataDir is handed over too: the gif tests seed a catalogue from outside
+    // the server process, which works because gifs.jsonl is folded on every
+    // read and blobs resolve by id alone (no in-memory index to invalidate).
+    await fn(base, dataDir)
   } finally {
     child.kill()
   }
@@ -628,6 +639,406 @@ test('reactions do not affect presence, unread signals, or session resumability'
   // not resumable - a reaction must not keep a dead session alive either.
   assert.equal(s.activeSessionFor('finn', t0 + SIXTY_MIN + 1000), null)
 })
+
+// --- gif catalogue ----------------------------------------------------------
+
+test('gif catalogue fold: newest wins per gifId, a missing file is empty, and one bad row costs only that row', async () => {
+  const c = await tmpCatalogue()
+  assert.deepEqual(await c.list(), []) // no gifs.jsonl yet: empty, not an error
+
+  const blobId = 'a'.repeat(64)
+  const g = await c.add({ blobId, set: GENERAL, by: 'cli', mime: 'image/gif', size: 11, name: 'wave.gif', now: 1000 })
+  assert.equal(g.created, true)
+  assert.equal((await c.get(g.gifId)).set, GENERAL)
+
+  assert.equal(await c.move(g.gifId, CURATED, 1001), true)
+  assert.equal((await c.get(g.gifId)).set, CURATED) // the move record won
+
+  // Hand-write garbage straight into the JSONL, bypassing the writers' own
+  // validation, to prove the fold is itself fail-safe (same posture as the
+  // getSession reaction test above).
+  const bad = [
+    { type: 'gif-frobnicate', gifId: g.gifId, ts: 1002 },            // unknown control type
+    { type: 'gif-retire', gifId: 'no-such-gif', ts: 1003 },          // orphaned target
+    { type: 'gif-move', gifId: 'no-such-gif', set: GENERAL, ts: 1004 },
+    { type: 'gif-add', gifId: 'no-bytes', set: GENERAL, ts: 1005 },  // no blobId: useless
+    { type: 'gif-add', gifId: g.gifId, blobId: 'b'.repeat(64), set: GENERAL, ts: 1006 }, // duplicate id
+    { type: 'gif-retire', ts: 1007 },                                // no gifId at all
+    {},                                                              // nothing at all
+  ]
+  for (const r of bad) await fs.appendFile(c.file, JSON.stringify(r) + '\n')
+  await fs.appendFile(c.file, 'not json at all\n') // truncated/corrupt write
+
+  const live = await c.list()
+  assert.equal(live.length, 1)          // exactly the one real entry
+  assert.equal(live[0].gifId, g.gifId)
+  assert.equal(live[0].set, CURATED)    // untouched by any of the garbage
+  assert.equal(live[0].blobId, blobId)  // the duplicate add did not overwrite it
+
+  // Retire hides it from both the picker and the send path, and appending is
+  // still refused for an id the fold does not know.
+  assert.equal(await c.retire(g.gifId, 1008), true)
+  assert.deepEqual(await c.list(), [])
+  assert.equal(await c.get(g.gifId), null)
+  assert.equal(await c.retire('does-not-exist', 1009), false)
+  assert.equal(await c.move('does-not-exist', GENERAL, 1010), false)
+  assert.equal(await c.retag('does-not-exist', ['x'], 1011), false)
+})
+
+test('gif catalogue list only returns the requested sets, newest first', async () => {
+  const c = await tmpCatalogue()
+  const one = await c.add({ blobId: '1'.repeat(64), set: GENERAL, by: 'cli', mime: 'image/gif', size: 1, name: 'a.gif', now: 1000 })
+  const two = await c.add({ blobId: '2'.repeat(64), set: GENERAL, by: 'cli', mime: 'image/gif', size: 1, name: 'b.gif', now: 2000 })
+  const three = await c.add({ blobId: '3'.repeat(64), set: CURATED, by: 'cli', mime: 'image/gif', size: 1, name: 'c.gif', now: 3000 })
+
+  assert.deepEqual((await c.list({ sets: [GENERAL] })).map((e) => e.gifId), [two.gifId, one.gifId])
+  assert.deepEqual((await c.list({ sets: [CURATED] })).map((e) => e.gifId), [three.gifId])
+  assert.deepEqual((await c.list({ sets: [GENERAL, CURATED] })).map((e) => e.gifId),
+    [three.gifId, two.gifId, one.gifId])
+  assert.deepEqual(await c.list({ sets: [] }), []) // asked for nothing, told nothing
+})
+
+test('identical bytes dedupe to one blob and one catalogue entry, while each send keeps its own ref id', async () => {
+  const b = await tmpBlobs()
+  const c = await tmpCatalogue()
+  const bytes = () => Readable.from([Buffer.from('GIF89a-same-bytes')])
+
+  const first = await b.write(bytes(), { mime: 'image/gif', name: 'wave.gif' })
+  const second = await b.write(bytes(), { mime: 'image/gif', name: 'copy-of-wave.gif' })
+  assert.equal(second.blobId, first.blobId) // content-addressed: same bytes, same id
+  assert.equal(first.deduped, false)
+  assert.equal(second.deduped, true)
+  assert.deepEqual(await fs.readdir(b.dir), [`${first.blobId}.gif`]) // one file, no temp left
+  assert.notEqual(second.id, first.id) // per-send ref ids still differ
+
+  const e1 = await c.add({ blobId: first.blobId, set: GENERAL, by: 'guest', mime: 'image/gif', size: first.size, name: first.name, now: 1000 })
+  const e2 = await c.add({ blobId: second.blobId, set: GENERAL, by: 'guest', mime: 'image/gif', size: second.size, name: second.name, now: 2000 })
+  assert.equal(e1.created, true)
+  assert.equal(e2.created, false)      // already catalogued
+  assert.equal(e2.gifId, e1.gifId)     // and it is the same entry
+  assert.equal((await c.list()).length, 1)
+  const adds = (await fs.readFile(c.file, 'utf8')).split('\n').filter((l) => l.includes('"gif-add"'))
+  assert.equal(adds.length, 1)         // exactly one gif-add was ever written
+
+  // A resend of retired bytes must not quietly bring the entry back.
+  await c.retire(e1.gifId, 3000)
+  const e3 = await c.add({ blobId: first.blobId, set: GENERAL, by: 'guest', mime: 'image/gif', size: first.size, name: first.name, now: 4000 })
+  assert.equal(e3.created, false)
+  assert.deepEqual(await c.list(), [])
+})
+
+test('curated activation is per thread: it survives re-auth into the same thread and dies with the thread', async () => {
+  // Also covers task 3.3: the lifecycle needs no new mechanism, so it is
+  // asserted here rather than implemented anywhere.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'))
+  let s = await new FileStore(dir).init()
+  const t0 = 1_000_000
+  const first = await s.createSession('mia', 'Mia', t0)
+
+  assert.equal(await s.setCuratedActive(first.sessionId, true), true)
+  assert.equal(s.isCuratedActive(first.sessionId), true)
+
+  // The guest's 2-minute away timer forces a re-auth. That resumes the SAME
+  // thread, so the activation is still there - the two clocks are unrelated.
+  assert.equal(s.activeSessionFor('mia', t0 + 60_000)?.sessionId, first.sessionId)
+  await s.touch(first.sessionId, t0 + 60_000)
+  await s.markGuestSeen(first.sessionId, t0 + 60_000)
+  assert.equal(s.isCuratedActive(first.sessionId), true)
+
+  // ...and across a server restart, since it lives on session meta.
+  s = await new FileStore(dir).init()
+  assert.equal(s.isCuratedActive(first.sessionId), true)
+
+  // "New session" for the same nickname: createSession already supersedes the
+  // prior thread, so the new one starts off and the old one is archived (which
+  // reads as inactive by derivation, with nothing to clean up).
+  const second = await s.createSession('mia', 'Mia', t0 + 120_000)
+  assert.equal(s.isCuratedActive(second.sessionId), false)
+  assert.equal(s.isCuratedActive(first.sessionId), false)
+  assert.equal(s.getMeta(first.sessionId).curatedActive, true) // retained, just not honoured
+
+  // Archiving ends the activation, and an archived thread can never be
+  // re-activated (that would revive it as a side effect).
+  await s.setCuratedActive(second.sessionId, true)
+  await s.archive(second.sessionId)
+  assert.equal(s.isCuratedActive(second.sessionId), false)
+  assert.equal(await s.setCuratedActive(second.sessionId, true), false)
+  assert.equal(s.isCuratedActive(second.sessionId), false)
+
+  assert.equal(await s.setCuratedActive('does-not-exist', true), false)
+  assert.equal(s.isCuratedActive('does-not-exist'), false)
+})
+
+test('activating curated is neither a message nor presence: no clock moves and no record is written', async () => {
+  const s = await tmpStore()
+  const t0 = 1_000_000
+  const sess = await s.createSession('finn', 'Finn', t0)
+  await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, t0 + 1000)
+  await s.markAdminSeen(sess.sessionId, t0 + 1500)
+  const before = { ...s.getMeta(sess.sessionId) }
+
+  // Long after the 60-min window would have closed, so if this bumped the
+  // activity clock the session would wrongly read as resumable below.
+  await s.setCuratedActive(sess.sessionId, true)
+  await s.setCuratedActive(sess.sessionId, false)
+
+  const after = s.getMeta(sess.sessionId)
+  assert.equal(after.lastActivityAt, before.lastActivityAt)
+  assert.equal(after.lastGuestMsgAt, before.lastGuestMsgAt)
+  assert.equal(after.lastAdminMsgAt, before.lastAdminMsgAt)
+  assert.equal(after.guestSeenAt, before.guestSeenAt)
+  assert.equal(after.adminSeenAt, before.adminSeenAt)
+
+  const msgs = await s.getSession(sess.sessionId)
+  assert.equal(msgs.length, 1) // no synthetic "curated on" message in the transcript
+  assert.equal(msgs[0].text, 'hi')
+  assert.equal(s.activeSessionFor('finn', t0 + SIXTY_MIN + 2000), null) // not kept alive
+})
+
+test('blob id guard accepts sha256 and legacy UUID, refuses traversal, and an oversize upload leaves nothing behind', async () => {
+  const b = await tmpBlobs()
+  const meta = await b.write(Readable.from([Buffer.from('GIF89a-bytes')]), { mime: 'image/gif', name: 'x.gif' })
+  assert.match(meta.blobId, /^[0-9a-f]{64}$/)
+  assert.equal((await b.read(meta.blobId)).mime, 'image/gif')
+
+  // A blob written by an earlier version still resolves - accepting the legacy
+  // shape is why no file on disk needed migrating.
+  const legacy = crypto.randomUUID()
+  await fs.writeFile(path.join(b.dir, `${legacy}.png`), 'OLD')
+  assert.equal((await b.read(legacy)).mime, 'image/png')
+
+  for (const bad of [
+    '../../etc/passwd', 'a/b', `../${legacy}`, `${meta.blobId}/../${legacy}`,
+    meta.blobId.toUpperCase(), meta.blobId.slice(0, 63), '', 'not-a-uuid', 42, null, undefined,
+  ]) {
+    assert.equal(await b.read(bad), null)
+  }
+
+  const before = (await fs.readdir(b.dir)).sort()
+  await assert.rejects(
+    b.write(Readable.from([Buffer.alloc(MAX_BYTES + 1)]), { mime: 'image/gif', name: 'big.gif' }),
+    (e) => e instanceof TooLarge,
+  )
+  // Neither a leftover .tmp- file nor a target: the hash is only known at the
+  // end, so a rejected upload never named a target in the first place.
+  assert.deepEqual((await fs.readdir(b.dir)).sort(), before)
+})
+
+test('the two axes are independent: archiving one send spares the catalogue and other sends, retiring a gif spares past sends', async () => {
+  const s = await tmpStore()
+  const b = await tmpBlobs()
+  const c = await tmpCatalogue()
+  const bytes = () => Readable.from([Buffer.from('GIF89a-shared')])
+  const sent1 = await b.write(bytes(), { mime: 'image/gif', name: 'nod.gif' })
+  const sent2 = await b.write(bytes(), { mime: 'image/gif', name: 'nod.gif' }) // same gif, sent again
+  const entry = await c.add({ blobId: sent1.blobId, set: GENERAL, by: 'guest', mime: 'image/gif', size: sent1.size, name: 'nod.gif', now: 1000 })
+
+  const sess = await s.createSession('mia', 'Mia', 1000)
+  await s.append(sess.sessionId, { from: 'guest', text: '', attachments: [sent1] }, 1001)
+  await s.append(sess.sessionId, { from: 'admin', text: '', attachments: [sent2] }, 1002)
+
+  // Axis 1: archive one send. The tombstone is keyed on the per-send ref id, so
+  // it cannot reach the other send that shares the bytes, nor the catalogue.
+  await s.archiveAttachment(sess.sessionId, sent1.id, 'guest', 1003)
+  let msgs = await s.getSession(sess.sessionId)
+  assert.equal(msgs[0].attachments[0].archived, true)
+  assert.equal(msgs[1].attachments[0].archived, undefined) // other send untouched
+  assert.equal((await c.get(entry.gifId)).gifId, entry.gifId)
+  assert.equal((await c.list()).length, 1)
+  assert.ok(await b.read(sent1.blobId)) // shared bytes retained
+
+  // Axis 2: retire the catalogue entry. It leaves the picker; both sends keep
+  // rendering, because a send holds its own ref and never consults the
+  // catalogue again.
+  await c.retire(entry.gifId, 1004)
+  assert.deepEqual(await c.list(), [])
+  assert.equal(await c.get(entry.gifId), null)
+  msgs = await s.getSession(sess.sessionId)
+  assert.equal(msgs.length, 2)
+  assert.equal(msgs[1].attachments[0].blobId, sent1.blobId)
+  assert.ok(await b.read(sent1.blobId))
+})
+
+// --- gif set scoping (end-to-end over real WebSockets) -----------------------
+// Scoping is the whole security story of the curated set, and it lives in the
+// WS handlers, not in any module - which sets a caller is entitled to depends
+// on their token's role and, for a guest, on their own thread's flag. So these
+// drive the real server over real sockets.
+
+// Seed a gif into a running server's data dir, the way `npm run gifs import`
+// would: bytes into the blob store, an entry into the catalogue.
+async function seedGif(dataDir, { set, bytes, name }) {
+  const b = await new BlobStore(dataDir).init()
+  const c = await new GifCatalogue(dataDir).init()
+  const meta = await b.write(Readable.from([Buffer.from(bytes)]), { mime: 'image/gif', name })
+  return c.add({ blobId: meta.blobId, set, by: 'cli', mime: 'image/gif', size: meta.size, name, now: Date.now() })
+}
+
+// Like wsOpen, but records every inbound frame. The listener is attached before
+// the socket opens so the unprompted history/inbox push is never missed.
+async function wsWatch(base, token) {
+  const { WebSocket } = await import('ws')
+  const ws = new WebSocket(base.replace('http', 'ws') + `/ws?token=${token}`)
+  const seen = []
+  ws.on('message', (raw) => { try { seen.push(JSON.parse(raw)) } catch { /* ignore */ } })
+  await new Promise((res, rej) => { ws.on('open', res); ws.on('error', rej) })
+  return { ws, seen, last: (type) => [...seen].reverse().find((f) => f.type === type) }
+}
+
+test('curated is scoped on read AND on write: a guest cannot see or send it until the admin switches it on for their thread', async () => {
+  await withServer(async (base, dataDir) => {
+    const gen = await seedGif(dataDir, { set: GENERAL, bytes: 'GIF89a-general', name: 'wave.gif' })
+    const cur = await seedGif(dataDir, { set: CURATED, bytes: 'GIF89a-curated', name: 'inside.gif' })
+
+    const g = await guestAuth(base, 'gif-guest')
+    const a = await adminAuth(base)
+    const guest = await wsWatch(base, g.token)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    assert.equal(guest.last('history').curatedActive, false)
+
+    // Read side, off: the curated KEY is absent, not present and empty - the
+    // picker draws one tab per key, so there is no seam hinting at a shelf.
+    guest.ws.send(JSON.stringify({ type: 'gifs' }))
+    await settle()
+    assert.deepEqual(guest.last('gifs').general.map((x) => x.gifId), [gen.gifId])
+    assert.equal('curated' in guest.last('gifs'), false)
+
+    // The admin owns both shelves and always sees both.
+    admin.ws.send(JSON.stringify({ type: 'gifs' }))
+    await settle()
+    assert.deepEqual(admin.last('gifs').curated.map((x) => x.gifId), [cur.gifId])
+
+    // Write side, off: a modified client that kept the gifId from somewhere is
+    // refused, with nothing appended and nothing broadcast.
+    let before = guest.seen.length
+    guest.ws.send(JSON.stringify({ type: 'send', gifId: cur.gifId }))
+    await settle()
+    assert.equal(guest.seen.length, before)
+    assert.equal(guest.last('message'), undefined)
+
+    // Admin switches it on for this thread.
+    admin.ws.send(JSON.stringify({ type: 'curated', sessionId: g.sessionId, active: true }))
+    await settle()
+    assert.deepEqual(guest.last('gifs').curated.map((x) => x.gifId), [cur.gifId]) // pushed, unasked
+    assert.equal(guest.last('history').curatedActive, true)
+
+    // The same send now lands, with the ref built server-side from the catalogue.
+    guest.ws.send(JSON.stringify({ type: 'send', gifId: cur.gifId }))
+    await settle()
+    const msg = guest.last('message').message
+    assert.equal(msg.attachments.length, 1)
+    assert.equal(msg.attachments[0].blobId, cur.blobId)
+    assert.equal(msg.attachments[0].mime, 'image/gif')
+    assert.notEqual(msg.attachments[0].id, cur.gifId)  // fresh per-send ref id
+    assert.notEqual(msg.attachments[0].id, cur.blobId)
+
+    // Switching it back off closes both doors again.
+    admin.ws.send(JSON.stringify({ type: 'curated', sessionId: g.sessionId, active: false }))
+    await settle()
+    assert.equal('curated' in guest.last('gifs'), false)
+    assert.equal(guest.last('history').curatedActive, false)
+    before = guest.seen.length
+    guest.ws.send(JSON.stringify({ type: 'send', gifId: cur.gifId }))
+    await settle()
+    assert.equal(guest.seen.length, before) // refused: not even a frame
+
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('a guest cannot activate curated, and cannot aim a gifs request at another thread', async () => {
+  await withServer(async (base, dataDir) => {
+    const cur = await seedGif(dataDir, { set: CURATED, bytes: 'GIF89a-curated', name: 'inside.gif' })
+    const sam = await guestAuth(base, 'sam-gif')
+    const zoe = await guestAuth(base, 'zoe-gif')
+    const a = await adminAuth(base)
+    const samWs = await wsWatch(base, sam.token)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+
+    // The guest asks to switch it on for their own thread. The guest handler has
+    // no 'curated' case at all, so this falls off the end: nothing written.
+    samWs.ws.send(JSON.stringify({ type: 'curated', sessionId: sam.sessionId, active: true }))
+    await settle()
+    samWs.ws.send(JSON.stringify({ type: 'gifs' }))
+    await settle()
+    assert.equal('curated' in samWs.last('gifs'), false)
+    assert.equal(samWs.last('history').curatedActive, false)
+
+    // Admin activates it for ZOE's thread only.
+    admin.ws.send(JSON.stringify({ type: 'curated', sessionId: zoe.sessionId, active: true }))
+    await settle()
+
+    // Sam asks again, this time naming zoe's session in the payload. Scoping
+    // comes from the token, so the payload field is ignored outright.
+    samWs.ws.send(JSON.stringify({ type: 'gifs', sessionId: zoe.sessionId }))
+    await settle()
+    assert.equal('curated' in samWs.last('gifs'), false)
+    // ...and the write side agrees: the curated check is against sam's thread.
+    const before = samWs.seen.length
+    samWs.ws.send(JSON.stringify({ type: 'send', gifId: cur.gifId, sessionId: zoe.sessionId }))
+    await settle()
+    assert.equal(samWs.seen.length, before)
+
+    // Zoe, whose thread WAS activated, does see it - so the negatives above are
+    // scoping working, not the feature being broken.
+    const zoeWs = await wsWatch(base, zoe.token)
+    await settle()
+    assert.equal(zoeWs.last('history').curatedActive, true)
+    zoeWs.ws.send(JSON.stringify({ type: 'gifs' }))
+    await settle()
+    assert.deepEqual(zoeWs.last('gifs').curated.map((x) => x.gifId), [cur.gifId])
+
+    samWs.ws.close(); zoeWs.ws.close(); admin.ws.close()
+  })
+})
+
+test('toggling curated with the guest away lights no cover-site signal', async () => {
+  // The failure this guards: if setCuratedActive bumped lastAdminMsgAt (the
+  // obvious "mark the thread active" reflex), flipping a shelf on for an absent
+  // guest would turn the search icon green on the public job board - a signal
+  // saying "you have mail" when nobody wrote anything.
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId })) // clears unopened
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+
+    admin.ws.send(JSON.stringify({ type: 'curated', sessionId: g.sessionId, active: true }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'switching a gif shelf on is not a message')
+
+    admin.ws.send(JSON.stringify({ type: 'curated', sessionId: g.sessionId, active: false }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+    admin.ws.close()
+  })
+})
+
+// The full-screen viewer is browser-only: no server surface, no store record,
+// nothing over the WS, and this repo has no UI test harness. Asserting on
+// jsdom-rendered markup would test React, not the three properties that matter,
+// each of which is about the browser's own behaviour. So it is verified by hand,
+// and the walkthrough lives here where the rest of the checks are:
+//
+//   1. Curated off: open a thread with a photo or gif in it. Tap the image -
+//      nothing happens. No pointer cursor, no aria-label, no overlay.
+//   2. Curated on (admin: "Curated on" in the thread header): tap the image. It
+//      fills the screen. The URL bar must be unchanged - no #hash, no new path,
+//      no new tab - and the network panel must show no new request, because the
+//      overlay reuses the src the thumbnail already cached.
+//   3. Long-press the full-screen image on a phone: no "Save image" sheet.
+//   4. Close it three ways: the ✕, the Escape key, a tap on the backdrop.
+//   5. Reopen it and walk away. Past IDLE_MS (2 min) the client locks itself:
+//      the viewer AND the chat must both vanish, leaving the job board with
+//      nothing on top of it. This is intended - a long watch is exactly the
+//      case the idle timer exists for, so no keep-alive was added.
+test('full-screen viewer is verified by hand in a browser, not asserted here', { skip: 'see the walkthrough comment above; no UI test harness in this repo' }, () => {})
 
 test('rate limiter refuses after max attempts in window', () => {
   const rl = new RateLimiter({ max: 3, windowMs: 1000 })

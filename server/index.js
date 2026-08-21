@@ -4,11 +4,13 @@
 
 import http from 'node:http'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { promises as fs, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { FileStore, REACTIONS } from './store.js'
 import { BlobStore, TooLarge, BadType } from './blobs.js'
+import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import {
   computeCode, adminPassword, RateLimiter, TokenStore,
 } from './auth.js'
@@ -25,6 +27,7 @@ const SIGNAL_NICKNAME = (process.env.SIGNAL_NICKNAME || 'friend').toLowerCase()
 
 const store = await new FileStore(DATA_DIR).init()
 const blobs = await new BlobStore(DATA_DIR).init()
+const catalogue = await new GifCatalogue(DATA_DIR).init()
 const tokens = new TokenStore()
 const limiter = new RateLimiter({ max: 5, windowMs: 60_000 })
 
@@ -99,6 +102,87 @@ function adminIsWatching(sessionId) {
   return false
 }
 
+// --- gif catalogue: scoping, contribution, send-by-reference ----------------
+// The sets a caller is entitled to see. The admin owns both shelves and always
+// sees both. A guest sees `curated` only while the admin has switched it on for
+// their own thread - and "their own thread" always means the session bound to
+// their token, never anything in the payload.
+function setsFor(role, sessionId) {
+  if (role === 'admin') return [GENERAL, CURATED]
+  return store.isCuratedActive(sessionId) ? [GENERAL, CURATED] : [GENERAL]
+}
+
+// Group the flat catalogue into the payload the picker renders as tabs. A set
+// the caller is not entitled to is ABSENT from the payload rather than present
+// and empty: the picker draws one tab per key it receives, so there is no seam
+// hinting at a shelf you were not given. Same reflex as 404ing a wrong passcode.
+async function gifPayload(sets) {
+  const out = { type: 'gifs' }
+  for (const s of sets) out[s] = []
+  for (const e of await catalogue.list({ sets })) {
+    out[e.set].push({
+      gifId: e.gifId, blobId: e.blobId, mime: e.mime, size: e.size, name: e.name, set: e.set,
+    })
+  }
+  return out
+}
+
+// Push a freshly scoped catalogue to everyone who might have a picker open on
+// this thread. The guest payload has to be built per thread (their visible sets
+// depend on their own activation state); the admin's never varies.
+async function pushGifs(sessionId) {
+  const guests = guestSockets.get(sessionId)
+  if (guests?.size) sendTo(guests, await gifPayload(setsFor('guest', sessionId)))
+  if (adminSockets.size) sendTo(adminSockets, await gifPayload(setsFor('admin')))
+}
+
+// Resolve { type:'send', gifId } into an attachment ref. This is the only place
+// set scoping can be enforced on WRITE: a curated gifId is refused in a thread
+// the admin never activated, so read-side scoping alone can't be walked around
+// by a modified client that kept a gifId from somewhere else.
+//
+// The ref is built here rather than trusted from the client - a fresh per-send
+// id, with everything else read from the catalogue.
+async function resolveGifRef(gifId, sessionId) {
+  const e = await catalogue.get(gifId) // null for unknown or retired
+  if (!e) return null
+  if (e.set === CURATED && !store.isCuratedActive(sessionId)) return null
+  return {
+    id: crypto.randomUUID(), // per-send ref id, distinct from the shared blobId
+    kind: 'image',
+    mime: e.mime,
+    name: e.name || 'gif',
+    size: e.size,
+    blobId: e.blobId,
+  }
+}
+
+// Crowd-sourcing: a gif someone sends joins the catalogue so it can be reused.
+// Three deliberate restrictions:
+//
+//  - Only `image/gif`. A photo is not catalogue material: the catalogue is
+//    global, so filing every png someone sent would put personal photos in
+//    another guest's picker. A shared gif is the leak this feature accepts;
+//    a shared photo is not.
+//  - mime and size come from the blob on disk, not the client's ref, so a
+//    forged ref can't write bogus catalogue metadata - and a blobId with no
+//    bytes behind it is not catalogued at all.
+//  - the set is decided here, not by the sender: a guest's contribution always
+//    lands in `general` because guests never write curated.
+async function contribute(attachments, by, set, now) {
+  let created = false
+  for (const a of attachments || []) {
+    if (!a?.blobId) continue
+    const found = await blobs.read(a.blobId)
+    if (!found || found.mime !== 'image/gif') continue
+    const entry = await catalogue.add({
+      blobId: a.blobId, set, by, mime: found.mime, size: found.size, name: a.name, now,
+    })
+    if (entry.created) created = true // already catalogued -> no second gif-add
+  }
+  return created
+}
+
 wss.on('connection', (ws, req, auth) => {
   if (auth.role === 'admin') {
     adminSockets.add(ws)
@@ -110,22 +194,59 @@ wss.on('connection', (ws, req, auth) => {
       } else if (m.type === 'open') {
         ws.openSessionId = m.sessionId // this socket is now watching this thread
         await store.markAdminSeen(m.sessionId, Date.now())
-        ws.send(JSON.stringify({ type: 'history', sessionId: m.sessionId, messages: await store.getSession(m.sessionId) }))
+        ws.send(JSON.stringify({
+          type: 'history',
+          sessionId: m.sessionId,
+          messages: await store.getSession(m.sessionId),
+          curatedActive: store.isCuratedActive(m.sessionId),
+        }))
+      } else if (m.type === 'gifs') {
+        ws.send(JSON.stringify(await gifPayload(setsFor('admin'))))
+      } else if (m.type === 'curated') {
+        // Admin-only, by construction: this branch is inside the admin handler,
+        // and the guest handler has no 'curated' case at all.
+        if (!await store.setCuratedActive(m.sessionId, m.active)) return
+        await pushGifs(m.sessionId) // the guest's curated tab appears/disappears live
+        // Ride the flag out on the payloads that already exist rather than
+        // inventing an outbound type: the guest reads it off `history`, and the
+        // admin's inbox rows carry it because it lives on session meta.
+        const messages = await store.getSession(m.sessionId)
+        const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
+        sendTo(guestSockets.get(m.sessionId), {
+          type: 'history', sessionId: m.sessionId, messages, seenAt,
+          adminLastLoginAt: store.getAdminLastLoginAt(),
+          curatedActive: store.isCuratedActive(m.sessionId),
+        })
+        sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() })
       } else if (m.type === 'send') {
-        const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments: m.attachments }, Date.now())
+        // A gifId is resolved server-side; anything unknown, retired, or
+        // curated-without-activation is dropped without appending a record.
+        let attachments = m.attachments
+        if (m.gifId) {
+          const ref = await resolveGifRef(m.gifId, m.sessionId)
+          if (!ref) return
+          attachments = [ref]
+        }
+        const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments }, Date.now())
         // A guest sitting in the thread reads this the moment it lands, so the
         // search icon must not claim it is waiting for them.
         if (guestIsLive(m.sessionId)) await store.markGuestSeen(m.sessionId, Date.now())
         sendTo(guestSockets.get(m.sessionId), { type: 'message', message: rec })
         sendTo(adminSockets, { type: 'message', message: rec }) // sync other admin tabs
+        // Fresh upload: file it under the tab the admin sent it from.
+        if (!m.gifId) {
+          const set = m.set === CURATED ? CURATED : GENERAL
+          if (await contribute(attachments, 'admin', set, Date.now())) await pushGifs(m.sessionId)
+        }
       } else if (m.type === 'archive-attachment') {
         // Either side can archive any attachment they see. Append a tombstone,
         // then push fresh history so both sides re-render it as "removed".
         await store.archiveAttachment(m.sessionId, m.attachId, 'admin', Date.now())
         const messages = await store.getSession(m.sessionId)
         const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
-        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt })
-        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages })
+        const curatedActive = store.isCuratedActive(m.sessionId)
+        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt, curatedActive })
+        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages, curatedActive })
       } else if (m.type === 'react') {
         // Admin sends an explicit sessionId (it's the hub for every thread).
         // Reject anything outside the fixed six before touching the store.
@@ -133,8 +254,9 @@ wss.on('connection', (ws, req, auth) => {
         await store.reactToMessage(m.sessionId, m.messageId, 'admin', m.emoji, Date.now())
         const messages = await store.getSession(m.sessionId)
         const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
-        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
-        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages })
+        const curatedActive = store.isCuratedActive(m.sessionId)
+        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt(), curatedActive })
+        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages, curatedActive })
       } else if (m.type === 'new') {
         // Admin starts a chat with a not-yet-present user by nickname. When that
         // person later auths with the same name, they resume this thread.
@@ -144,7 +266,12 @@ wss.on('connection', (ws, req, auth) => {
           const existing = store.activeSessionFor(guest, Date.now())
           const sess = existing || await store.createSession(guest, nick, Date.now())
           ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
-          ws.send(JSON.stringify({ type: 'history', sessionId: sess.sessionId, messages: await store.getSession(sess.sessionId) }))
+          ws.send(JSON.stringify({
+            type: 'history',
+            sessionId: sess.sessionId,
+            messages: await store.getSession(sess.sessionId),
+            curatedActive: store.isCuratedActive(sess.sessionId),
+          }))
         }
       } else if (m.type === 'archive') {
         await store.archive(m.sessionId)
@@ -165,7 +292,16 @@ wss.on('connection', (ws, req, auth) => {
   ws.on('message', async (raw) => {
     const m = JSON.parse(raw)
     if (m.type === 'send') {
-      const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments: m.attachments }, Date.now())
+      // Same server-side resolution as the admin path. `sessionId` is the one
+      // bound to this token, so the curated check is against THIS guest's
+      // thread and cannot be aimed at another.
+      let attachments = m.attachments
+      if (m.gifId) {
+        const ref = await resolveGifRef(m.gifId, sessionId)
+        if (!ref) return
+        attachments = [ref]
+      }
+      const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments }, Date.now())
       // Only if the admin has THIS thread open - a connected admin looking at
       // someone else's thread has not seen this, and the briefcase should stay
       // green for them.
@@ -173,13 +309,24 @@ wss.on('connection', (ws, req, auth) => {
       sendTo(guestSockets.get(sessionId), { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'message', message: rec })
       sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() }) // unread bump
+      // A guest contribution always files to `general`, whatever the payload
+      // says and whether or not curated is active for them - guests never
+      // write the curated shelf.
+      if (!m.gifId) {
+        if (await contribute(attachments, 'guest', GENERAL, Date.now())) await pushGifs(sessionId)
+      }
+    } else if (m.type === 'gifs') {
+      // Scoped from the session bound to this token. An m.sessionId in the
+      // payload, if present, is ignored - same rule as 'react' below.
+      ws.send(JSON.stringify(await gifPayload(setsFor('guest', sessionId))))
     } else if (m.type === 'archive-attachment') {
       // Guest deletes an attachment in their own thread (any, either side's).
       await store.archiveAttachment(sessionId, m.attachId, 'guest', Date.now())
       const messages = await store.getSession(sessionId)
       const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
-      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
-      sendTo(adminSockets, { type: 'history', sessionId, messages })
+      const curatedActive = store.isCuratedActive(sessionId)
+      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt(), curatedActive })
+      sendTo(adminSockets, { type: 'history', sessionId, messages, curatedActive })
     } else if (m.type === 'react') {
       // sessionId comes from the guest's own auth token (bound at connection),
       // NEVER from the client payload - a guest must not be able to react in
@@ -188,21 +335,31 @@ wss.on('connection', (ws, req, auth) => {
       await store.reactToMessage(sessionId, m.messageId, 'guest', m.emoji, Date.now())
       const messages = await store.getSession(sessionId)
       const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
-      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })
-      sendTo(adminSockets, { type: 'history', sessionId, messages })
+      const curatedActive = store.isCuratedActive(sessionId)
+      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt(), curatedActive })
+      sendTo(adminSockets, { type: 'history', sessionId, messages, curatedActive })
     }
+    // Note the absence: there is no 'curated' case here. Activating the curated
+    // set is the admin's, so a guest sending it falls off the end of this chain
+    // and nothing happens - no metadata written, nothing broadcast.
   })
   // Load history + the guest's prior "seen" marker (for the unread divider),
   // advance the marker to now, and touch presence so the activity clock
   // reflects "someone connected", not just "someone typed". adminLastLoginAt
   // rides along on the same payload rather than a new message type - it's
-  // the admin's last LOGIN time, not derived from messages.
+  // the admin's last LOGIN time, not derived from messages. curatedActive rides
+  // the same payload for the same reason: it's thread state, not a message, so
+  // it needs no outbound type of its own.
   Promise.all([
     store.getSession(sessionId),
     store.markGuestSeen(sessionId, Date.now()),
     store.touch(sessionId, Date.now()),
   ]).then(([messages, seenAt]) =>
-    ws.send(JSON.stringify({ type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt() })))
+    ws.send(JSON.stringify({
+      type: 'history', sessionId, messages, seenAt,
+      adminLastLoginAt: store.getAdminLastLoginAt(),
+      curatedActive: store.isCuratedActive(sessionId),
+    })))
 })
 
 // --- HTTP -------------------------------------------------------------------

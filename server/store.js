@@ -297,6 +297,37 @@ export class FileStore {
     })
   }
 
+  // Whether the admin has switched the curated gif set on for this thread.
+  // Admin-only to set; a guest socket asking for it is dropped at the WS layer.
+  //
+  // The field lives on session meta rather than in client state or a global
+  // flag, which is what makes "active only for this thread" true without an
+  // expiry timer or any cleanup code: createSession already archives a
+  // nickname's previous session, so a nickname has exactly one live thread, and
+  // "New session" or archiving ends the activation by ending the thread.
+  //
+  // Deliberately does NOT touch lastActivityAt / lastAdminMsgAt /
+  // lastGuestMsgAt - same posture as reactToMessage. Switching a shelf on is
+  // not a message and not presence: it must not keep a stale thread resumable
+  // and must not flip the green cover-site icons.
+  setCuratedActive(sessionId, active) {
+    return this._serialize(async () => {
+      const m = this.meta[sessionId]
+      if (!m || m.archived) return false // never revive an archived thread
+      m.curatedActive = !!active
+      await this._saveMeta()
+      return true
+    })
+  }
+
+  // Read side. Archived is treated as inactive by derivation rather than by
+  // clearing the field on archive - the same way _resumable derives rather than
+  // mutating - so there is still no cleanup step anywhere.
+  isCuratedActive(sessionId) {
+    const m = this.meta[sessionId]
+    return !!m && !m.archived && !!m.curatedActive
+  }
+
   // Admin inbox: all sessions (optionally one guest's), newest first,
   // archived excluded from active listing.
   listSessions(guest) {

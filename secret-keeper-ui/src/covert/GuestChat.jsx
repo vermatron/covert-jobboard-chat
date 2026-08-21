@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
 import { ReactionBar } from './reactions.jsx'
+import { GifButton, GifPicker } from './gifs.jsx'
 import { fmt, roundToQuarterHour } from './time.js'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
@@ -11,6 +12,11 @@ export default function GuestChat({ session, setSession, onLock }) {
   const [text, setText] = useState('')
   const [seenAt, setSeenAt] = useState(0) // guest's prior "last seen" ts
   const [adminLastLoginAt, setAdminLastLoginAt] = useState(null) // null = never recorded
+  // Whether the admin has switched the curated set on for this thread. Drives
+  // both the extra picker tab and whether media opens full screen.
+  const [curatedActive, setCuratedActive] = useState(false)
+  const [gifSets, setGifSets] = useState(null) // { general: [...], curated?: [...] }
+  const [showGifs, setShowGifs] = useState(false)
   const fileRef = useRef(null)
   const endRef = useRef(null)
 
@@ -19,8 +25,18 @@ export default function GuestChat({ session, setSession, onLock }) {
       setMessages(ev.messages)
       setSeenAt(ev.seenAt ?? 0)
       if (ev.adminLastLoginAt) setAdminLastLoginAt(ev.adminLastLoginAt)
+      // Rides the history payload rather than a message type of its own. Only
+      // honour it when the key is actually present, so a payload that predates
+      // it can never silently switch the curated tab off.
+      if ('curatedActive' in ev) setCuratedActive(!!ev.curatedActive)
     }
     else if (ev.type === 'message') setMessages((m) => [...m, ev.message])
+    else if (ev.type === 'gifs') {
+      // The server sends only the sets we may see; a set we may not is absent,
+      // not empty. Store the payload as-is so the picker draws a tab per key.
+      const { type, ...sets } = ev
+      setGifSets(sets)
+    }
     else if (ev.type === 'archived') onLock() // admin archived: drop to cover site
   }, [onLock])
 
@@ -48,6 +64,19 @@ export default function GuestChat({ session, setSession, onLock }) {
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', attachId })
   const react = (messageId, emoji) => send({ type: 'react', messageId, emoji })
+
+  function toggleGifs() {
+    const open = !showGifs
+    setShowGifs(open)
+    if (open) send({ type: 'gifs' }) // ask fresh; the server re-scopes every time
+  }
+
+  // Send by reference: the server resolves the gifId and builds the attachment
+  // ref itself, so nothing about the gif is trusted from here.
+  function pickGif(gif) {
+    send({ type: 'send', gifId: gif.gifId })
+    setShowGifs(false)
+  }
 
   async function newSession() {
     const res = await fetch('/api/session/new', {
@@ -89,7 +118,7 @@ export default function GuestChat({ session, setSession, onLock }) {
             <div className={`flex ${m.from === 'guest' ? 'justify-end' : 'justify-start'}`}>
               <div className={`max-w-[75%] rounded-2xl px-4 py-2 ${m.from === 'guest' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
                 {m.text}
-                <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} />
+                <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} fullscreen={curatedActive} />
                 {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
                     darker on own messages and lighter on the dark bubble. */}
                 <p className={`mt-0.5 text-[10px] ${m.from === 'guest' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
@@ -106,9 +135,19 @@ export default function GuestChat({ session, setSession, onLock }) {
         <div ref={endRef} />
       </div>
 
+      {showGifs && (
+        <GifPicker
+          sets={gifSets}
+          token={session.token}
+          onPick={pickGif}
+          onClose={() => setShowGifs(false)}
+        />
+      )}
+
       <form onSubmit={submit} className="flex items-center gap-2 border-t border-white/10 p-3">
         <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" onChange={pickFile} className="hidden" />
         <button type="button" onClick={() => fileRef.current?.click()} className="shrink-0 rounded-full bg-white/10 px-3 py-2.5 text-lg hover:bg-white/20" aria-label="Attach image">📎</button>
+        <GifButton onClick={toggleGifs} active={showGifs} />
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}

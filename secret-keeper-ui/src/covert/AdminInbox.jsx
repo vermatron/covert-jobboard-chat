@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile, Attachments } from './attachments.jsx'
 import { ReactionBar } from './reactions.jsx'
+import { GifButton, GifPicker } from './gifs.jsx'
 import { fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
@@ -14,11 +15,18 @@ export default function AdminInbox({ session, onLock }) {
   const endRef = useRef(null)
   const fileRef = useRef(null)
   const [showList, setShowList] = useState(true) // mobile: sidebar slide-over
+  const [gifSets, setGifSets] = useState(null) // admin always gets both sets
+  const [showGifs, setShowGifs] = useState(false)
+  const [gifTab, setGifTab] = useState('general') // which shelf an upload files under
 
   const pendingOpen = useRef(false) // set when we start a new chat; adopt next history
 
   const onEvent = useCallback((ev) => {
     if (ev.type === 'inbox') setSessions(ev.sessions)
+    else if (ev.type === 'gifs') {
+      const { type, ...sets } = ev
+      setGifSets(sets)
+    }
     else if (ev.type === 'history') {
       // A "new chat" reply arrives with a fresh sessionId — adopt it as open.
       if (pendingOpen.current) {
@@ -63,7 +71,20 @@ export default function AdminInbox({ session, onLock }) {
     e.target.value = ''
     if (!file || !openId) return
     const meta = await uploadFile(session.token, file)
-    if (meta) send({ type: 'send', sessionId: openId, text: '', attachments: [meta] })
+    // `set` files the contribution under the shelf whose tab is open. The server
+    // decides what to do with it (and ignores it entirely from a guest).
+    if (meta) send({ type: 'send', sessionId: openId, text: '', attachments: [meta], set: gifTab })
+  }
+
+  function toggleGifs() {
+    const open = !showGifs
+    setShowGifs(open)
+    if (open) send({ type: 'gifs' })
+  }
+
+  function pickGif(gif) {
+    send({ type: 'send', sessionId: openId, gifId: gif.gifId })
+    setShowGifs(false)
   }
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', sessionId: openId, attachId })
@@ -77,7 +98,18 @@ export default function AdminInbox({ session, onLock }) {
     setMessages([])
   }
 
-  const openNick = sessions.find((s) => s.sessionId === openId)?.nickname
+  const openSession = sessions.find((s) => s.sessionId === openId)
+  const openNick = openSession?.nickname
+  // Read off the inbox rows rather than kept as separate state: curatedActive
+  // lives on session meta, so the inbox listing already carries it and the
+  // server re-sends the inbox whenever it changes. One source of truth.
+  const curatedActive = !!openSession?.curatedActive
+
+  // Per thread, and only the admin can do it. Not a message and not presence:
+  // the server writes the flag without touching any clock or signal.
+  const toggleCurated = () => {
+    if (openId) send({ type: 'curated', sessionId: openId, active: !curatedActive })
+  }
 
   return (
     <div className="fixed inset-0 z-40 flex bg-alibaba-gray-900 text-white">
@@ -121,19 +153,32 @@ export default function AdminInbox({ session, onLock }) {
                 <button onClick={() => setShowList(true)} className="shrink-0 text-white/70 hover:text-white md:hidden" aria-label="Show threads">☰</button>
                 <p className="truncate font-semibold">{openNick}</p>
               </div>
-              <button
-                onClick={archive}
-                className="rounded-lg bg-white/10 px-3 py-1.5 text-sm text-red-300 hover:bg-red-500/20"
-              >
-                Archive chat
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  onClick={toggleCurated}
+                  aria-pressed={curatedActive}
+                  className={`rounded-lg px-3 py-1.5 text-sm ${
+                    curatedActive
+                      ? 'bg-alibaba-orange text-black'
+                      : 'bg-white/10 text-white/70 hover:bg-white/20'
+                  }`}
+                >
+                  Curated {curatedActive ? 'on' : 'off'}
+                </button>
+                <button
+                  onClick={archive}
+                  className="rounded-lg bg-white/10 px-3 py-1.5 text-sm text-red-300 hover:bg-red-500/20"
+                >
+                  Archive chat
+                </button>
+              </div>
             </header>
             <div className="flex-1 space-y-2 overflow-y-auto px-4 py-4">
               {messages.map((m) => (
                 <div key={m.id} className={`flex ${m.from === 'admin' ? 'justify-end' : 'justify-start'}`}>
                   <div className={`max-w-[70%] rounded-2xl px-4 py-2 ${m.from === 'admin' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
                     {m.text}
-                    <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} />
+                    <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} fullscreen={curatedActive} />
                     {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
                         darker on own messages and lighter on the dark bubble. */}
                     <p className={`mt-0.5 text-[10px] ${m.from === 'admin' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
@@ -148,9 +193,19 @@ export default function AdminInbox({ session, onLock }) {
               ))}
               <div ref={endRef} />
             </div>
+            {showGifs && (
+              <GifPicker
+                sets={gifSets}
+                token={session.token}
+                onPick={pickGif}
+                onTab={setGifTab}
+                onClose={() => setShowGifs(false)}
+              />
+            )}
             <form onSubmit={submit} className="flex items-center gap-2 border-t border-white/10 p-3">
               <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" onChange={pickFile} className="hidden" />
               <button type="button" onClick={() => fileRef.current?.click()} className="shrink-0 rounded-full bg-white/10 px-3 py-2.5 text-lg hover:bg-white/20" aria-label="Attach image">📎</button>
+              <GifButton onClick={toggleGifs} active={showGifs} />
               <input
                 value={text}
                 onChange={(e) => setText(e.target.value)}
