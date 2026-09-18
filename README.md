@@ -27,7 +27,7 @@ ADMIN_PASSWORD='your-secret' npm start
 ```
 
 Config via env: `PORT` (default 8080), `DATA_DIR` (default `server/data`),
-`ADMIN_PASSWORD` (the fixed admin login — set this; dev default warns if unset).
+`ADMIN_PASSWORD` (the fixed admin login - set this; dev default warns if unset).
 
 ### Codes
 
@@ -45,14 +45,14 @@ npm run codes
 
 ## Using it
 
-1. Open the site — it's just a job board.
+1. Open the site - it's just a job board.
 2. Click the **`·`** dot in the footer copyright line **3 times** (within ~1.2s).
 3. A passcode box appears (URL never changes).
    - **Guest**: enter a name + today's guest code → your private 1:1 chat.
    - **Admin**: click the faint `·` at the bottom of the box, enter the admin code
      → inbox of every guest thread.
 4. The chat closes back to the job board on: tab close, minimize, switching tab,
-   losing window focus, or 2 minutes idle — and needs the code again to reopen.
+   losing window focus, or 2 minutes idle - and needs the code again to reopen.
 
 ## How the pieces connect
 
@@ -80,7 +80,7 @@ npm run codes
 ## Admin-initiated chat
 
 In the admin inbox, **+ New** starts a thread with a person who hasn't shown up
-yet — you enter a nickname and can leave messages. When that person later
+yet - you enter a nickname and can leave messages. When that person later
 authenticates with the **same nickname** (+ the day's guest code), they resume
 that exact thread and see everything you left. If a live thread for that
 nickname already exists, + New just opens it instead of creating a duplicate.
@@ -89,7 +89,7 @@ nickname already exists, + New just opens it instead of creating a duplicate.
 
 The admin **Archive chat** button removes a thread from both sides (it vanishes
 from your inbox and, if the guest is connected, they're dropped back to the job
-board). Archiving **retains the data on disk** — it is not deleted.
+board). Archiving **retains the data on disk** - it is not deleted.
 
 Restore is intentionally command-line only (no UI), run on the Pi against the
 same `DATA_DIR`:
@@ -103,6 +103,220 @@ npm run chats restore <sessionId> # un-archive: chat returns to the inbox
 
 After `restore`, restart the server so the running process reloads metadata
 from disk.
+
+## Composing, replying, copying
+
+The composer is one component (`Composer.jsx`) used by both chats. Every control
+in it except the text field is a **fixed 44px icon button** - photo, GIF, send -
+and the field is the only thing that flexes. That is not styling: both chats used
+to hand-maintain the same row ending in a text "Send" button, and on a phone in
+portrait that button was pushed off the right edge, leaving the app's primary
+action unreachable. Fixed squares plus one flexible field fits 320px with about
+150px left for typing, and a long draft can no longer move anything.
+
+**Reply to a message.** Tap the ↩ under a bubble, and the message you are
+answering appears above the composer. Send, and your message carries a quote of
+it: sender label, one line of the original text (or 📷 for a photo), and a
+colored bar. Tap the quote and the thread scrolls to the original and flashes it
+for a moment.
+
+The quote is **built by the server from its own stored record**, not sent by the
+client. Only the target's id travels on the wire, so a modified client cannot put
+words in someone else's mouth, and the lookup is scoped to one thread - quoting
+across threads is impossible by construction rather than by a check. The excerpt
+is flattened to a single line and capped at 140 characters when it's written, so
+the quote can never be longer than the reply. Cancelling a pending reply keeps
+your draft text; only the quote goes.
+
+Replies are ordinary messages in every other respect: they advance the 60-minute
+session clock, they raise the green icons, and they reload after a restart. A
+quote of a message that can't be resolved (an id from another thread, a corrupt
+record) is **dropped, and the message still sends** - losing the decoration beats
+losing what someone typed.
+
+**Copy a message.** Every message with text has a copy control beside its
+timestamp. When the text contains a URL it copies just the URL and shows 🔗;
+otherwise it copies the whole message and shows ⧉. A tick confirms it worked.
+
+Copy has to work on plain HTTP, which is how this runs on the Pi, and a non-HTTPS
+origin isn't a secure context, so `navigator.clipboard` doesn't exist there at
+all. `clipboard.js` therefore tries the async API when it's available and falls
+back to an off-screen textarea with `document.execCommand('copy')`, restoring
+focus afterwards. On the Pi the fallback is the only path, and it fires no `blur`
+or `visibilitychange`, so copying never trips the away timer.
+
+**Colors.** The chat overlay uses its own `chat.*` palette (dark panels, a blue
+accent) defined next to the cover site's `alibaba.*` one in
+`tailwind.config.js`. The two never mix: the job board keeps its orange, and the
+accent is blue rather than green because green already means "there's something
+waiting" on the cover site. Repainting the chat is therefore contained - every
+`chat-` class lives under `src/covert/`.
+
+## Attachments (images & gifs)
+
+Both guest and admin can attach images with the **photo** button in the composer.
+A gif is just an image file, so uploading a `.gif` you have always works - and
+gifs sent that way join the local **gif catalogue** below, so nobody has to
+upload the same reaction twice. There is still no Giphy/Tenor search, on purpose:
+that would need an API key and phone home, breaking the self-contained posture.
+
+- Allowed types: `png`, `jpeg`, `gif`, `webp`. Max **10 MB** per file.
+- Bytes are stored locally in `server/data/blobs/` (already gitignored, never
+  committed). The chat transcript stores only a reference, not the bytes.
+- Blobs are **content-addressed and deduplicated**: the filename is the sha256
+  of the bytes, so the same gif sent ten times is one file on disk. A reference
+  therefore carries two ids - a per-send `id` (what 🗑 acts on) and a shared
+  `blobId` (the bytes). This is what keeps a crowd-sourced catalogue from
+  growing a copy per send.
+- **Delete = archive**: either side can tap **🗑** on any attachment. It turns
+  into a "removed" placeholder for everyone, but the blob is **never deleted
+  from disk** - same retention rule as archived chats. Because one blob can now
+  back many sends, archiving a send never touches bytes another send is still
+  using.
+- Long-press "Save image" is suppressed on the full-screen viewer. Treat it as a
+  **deterrent, not a control**: a screenshot still works, and so does opening
+  devtools. It's there so a resting thumb doesn't quietly drop a gif into the
+  phone's camera roll.
+
+Restore a deleted attachment (command-line only, like chat restore):
+
+```bash
+cd server
+npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see it
+```
+
+## Gif catalogue
+
+The chat keeps its own gif catalogue: files on the Pi, no external API, no key,
+no egress. Any gif sent through the chat joins it, so the collection is
+crowd-sourced by whoever is using the thing. Tap **GIF** next to the photo button
+to browse and send one - picking from the catalogue sends a reference, so it costs
+no upload and no second copy on disk.
+
+Two sets, and they differ by **provenance, not secrecy**:
+
+| Set | Who writes it | Who sees it |
+| --- | --- | --- |
+| `general` | anyone - every gif sent joins it | everyone, always |
+| `curated` | admin only (composer tab, or the CLI) | the admin, plus a guest whose thread has it switched on |
+
+**`curated` is not hidden and not access-controlled.** Say that plainly, because
+the name invites the opposite reading. It's a second shelf the admin fills and
+switches on when they want it, and that's all. Specifically:
+
+- Both sets live in the same flat `blobs/` bag. A curated gif isn't
+  distinguishable on disk from any other attachment, and set membership is a
+  field in `gifs.jsonl`, never a directory.
+- `/api/blob/<id>` is token-gated but **not set-scoped**. Any authenticated
+  client that learns a `blobId` can fetch those bytes. Sets scope the *picker
+  and the send path*, not the bytes.
+- The catalogue is **global, not per-thread**. A gif one guest sends is offered
+  to the next one. That's what crowd-sourcing costs, and it was accepted
+  deliberately: if you wouldn't want it seen by another guest, don't send it.
+
+Curated *writes* are admin-only server-side: a guest's contribution files to
+`general` whatever their client claims. Only `image/gif` is catalogued at all -
+a photo someone sent must never turn up in another guest's picker.
+
+### Switching curated on for a thread
+
+The admin's thread header has a **Curated on/off** toggle. It applies to **that
+one thread**, takes effect live (the guest's extra tab appears and disappears
+with no reload), and is refused from a guest socket - there is no guest-side
+control, and the server has no code path for one.
+
+It's **not a third clock** (see "Two clocks, and they are unrelated" above). It
+isn't time-based at all - just a flag on the thread's metadata. So:
+
+- it holds straight through the 2-minute away timer and every re-auth, because
+  those hand you back the *same* thread;
+- it survives a server restart, since it sits on disk with the rest of the
+  session metadata;
+- it **dies with the thread**. "New session" or **Archive chat** ends it, because
+  a nickname has exactly one live thread and the flag stayed with the old one.
+  No expiry timer, no cleanup step, nothing to remember to switch off.
+
+Scoping is enforced on read *and* on write. A guest whose thread is off doesn't
+receive the curated set at all - the key is absent from the payload rather than
+present and empty, so their picker shows no seam - and a modified client that
+sends a curated `gifId` anyway is refused server-side.
+
+### Seeding a set (CLI)
+
+Bulk curation is command-line only, like chat restore. Copy a folder of gifs onto
+the Pi and point the importer at it; the files can live anywhere, since the
+importer files them by record, not by moving them into a set directory.
+
+```bash
+cd server
+npm run gifs -- list [set]                    # gifId, set, size, tags
+npm run gifs -- import ./drop --set=curated   # hash, store and register a folder
+npm run gifs -- move <gifId> curated          # move between sets
+npm run gifs -- retire <gifId>                # withdraw from the picker
+```
+
+Mind the `--` and the `--set=` form: `npm run` swallows a bare `--set curated`.
+Called directly (`node gif-cli.js import ./drop --set curated`) either form
+works.
+
+`import` is idempotent on bytes - re-running it writes no second file and no
+second catalogue entry. Disallowed types and oversize files are skipped and
+listed at the end. `retire` hides a gif from the picker and **keeps the bytes**:
+every past send of it still renders, the same retain-never-delete rule as
+everywhere else. The running server folds `gifs.jsonl` on every read, so
+`move`/`retire` need no restart - reconnect the chat to refresh a picker that is
+already open.
+
+Keyword search is designed for but not built: every entry carries a `tags` array,
+the fold already understands a `gif-retag` record, and the picker holds the search
+box's slot open. See "Not yet".
+
+## Full-screen media
+
+Tapping any photo or gif in any thread opens it full screen. This used to be
+gated on the thread's curated flag, which meant "can I tap this photo?" depended
+on a switch the guest can't see, so the same photo was tappable or not for
+reasons that looked like a bug. The viewer was always general-purpose; only the
+gate was specific, so the gate is gone. Curated still does its real job, which is
+which gif shelves the picker offers. The "removed" placeholder for an archived
+attachment is never tappable - there is nothing behind it to show.
+
+It's an **in-page overlay**, deliberately not the platform full-screen API and
+not a new tab:
+
+- The **URL never changes** - no new path, no `#hash`, no `window.open`. Not
+  navigating is the entire point (see "Links in chat" under "Not yet" below).
+- It fires **no request**: the overlay reuses the same `/api/blob/...` source the
+  thumbnail already loaded.
+- No download link, and long-press save is suppressed (deterrent only, as above).
+- Close it with the ✕, the Escape key, or a tap on the backdrop.
+
+**A long watch will still lock you out, and that's intended.** The viewer doesn't
+suppress the idle timer and doesn't ping to keep the session alive. Watch a gif
+loop for two minutes without touching anything and the client locks exactly as it
+would anywhere else: viewer and chat close together, and you're back on the job
+board. The idle timer is the primary deniability control, and a media viewer
+isn't a good enough reason to poke a hole in it.
+
+## Reactions
+
+Either side can react to any message with one of six fixed emoji: 👍 ❤️ 😂 😮
+😢 🙏. Tap the small `⊕` under a bubble to open the picker. The button is dim
+but always drawn rather than revealed on hover, because hover never fires on a
+phone. Selecting the same emoji again removes it; a different one replaces it.
+Each person gets one reaction per message, and both are shown side by side with
+a faint ring around your own.
+
+The six are enforced server-side (`REACTIONS` in `store.js`); anything else is
+dropped, so a modified client can't inject an arbitrary emoji. Reactions are
+append-only control records, the same pattern the attachment archive/restore
+tombstones already use: nothing is ever rewritten, and a malformed, orphaned,
+or outright corrupt record is skipped - message text and attachments always
+render regardless.
+
+A reaction is deliberately **not** a message. It doesn't advance the 60-minute
+session clock and doesn't flip the green icons, so a stale thread can't be kept
+alive, or a signal raised, by tapping an emoji.
 
 ## Inspector (internal, read-only)
 
@@ -256,182 +470,29 @@ conversation; this port reaches every conversation the Pi has ever stored. The
 private-caller check would refuse an internet client anyway, but do not make it
 the only thing standing there.
 
-## Attachments (images & gifs)
-
-Both guest and admin can attach images with the **📎** button in the composer.
-A gif is just an image file, so uploading a `.gif` you have always works - and
-gifs sent that way join the local **gif catalogue** below, so nobody has to
-upload the same reaction twice. There is still no Giphy/Tenor search, on purpose:
-that would need an API key and phone home, breaking the self-contained posture.
-
-- Allowed types: `png`, `jpeg`, `gif`, `webp`. Max **10 MB** per file.
-- Bytes are stored locally in `server/data/blobs/` (already gitignored, never
-  committed). The chat transcript stores only a reference, not the bytes.
-- Blobs are **content-addressed and deduplicated**: the filename is the sha256
-  of the bytes, so the same gif sent ten times is one file on disk. A reference
-  therefore carries two ids - a per-send `id` (what 🗑 acts on) and a shared
-  `blobId` (the bytes). This is what keeps a crowd-sourced catalogue from
-  growing a copy per send.
-- **Delete = archive**: either side can tap **🗑** on any attachment. It turns
-  into a "removed" placeholder for everyone, but the blob is **never deleted
-  from disk** - same retention rule as archived chats. Because one blob can now
-  back many sends, archiving a send never touches bytes another send is still
-  using.
-- Long-press "Save image" is suppressed on the full-screen viewer. Treat it as a
-  **deterrent, not a control**: a screenshot still works, and so does opening
-  devtools. It's there so a resting thumb doesn't quietly drop a gif into the
-  phone's camera roll.
-
-Restore a deleted attachment (command-line only, like chat restore):
-
-```bash
-cd server
-npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see it
-```
-
-## Gif catalogue
-
-The chat keeps its own gif catalogue: files on the Pi, no external API, no key,
-no egress. Any gif sent through the chat joins it, so the collection is
-crowd-sourced by whoever is using the thing. Tap **GIF** next to 📎 to browse and
-send one - picking from the catalogue sends a reference, so it costs no upload
-and no second copy on disk.
-
-Two sets, and they differ by **provenance, not secrecy**:
-
-| Set | Who writes it | Who sees it |
-| --- | --- | --- |
-| `general` | anyone - every gif sent joins it | everyone, always |
-| `curated` | admin only (composer tab, or the CLI) | the admin, plus a guest whose thread has it switched on |
-
-**`curated` is not hidden and not access-controlled.** Say that plainly, because
-the name invites the opposite reading. It's a second shelf the admin fills and
-switches on when they want it, and that's all. Specifically:
-
-- Both sets live in the same flat `blobs/` bag. A curated gif isn't
-  distinguishable on disk from any other attachment, and set membership is a
-  field in `gifs.jsonl`, never a directory.
-- `/api/blob/<id>` is token-gated but **not set-scoped**. Any authenticated
-  client that learns a `blobId` can fetch those bytes. Sets scope the *picker
-  and the send path*, not the bytes.
-- The catalogue is **global, not per-thread**. A gif one guest sends is offered
-  to the next one. That's what crowd-sourcing costs, and it was accepted
-  deliberately: if you wouldn't want it seen by another guest, don't send it.
-
-Curated *writes* are admin-only server-side: a guest's contribution files to
-`general` whatever their client claims. Only `image/gif` is catalogued at all -
-a photo someone sent must never turn up in another guest's picker.
-
-### Switching curated on for a thread
-
-The admin's thread header has a **Curated on/off** toggle. It applies to **that
-one thread**, takes effect live (the guest's extra tab appears and disappears
-with no reload), and is refused from a guest socket - there is no guest-side
-control, and the server has no code path for one.
-
-It's **not a third clock** (see "Two clocks, and they are unrelated" above). It
-isn't time-based at all - just a flag on the thread's metadata. So:
-
-- it holds straight through the 2-minute away timer and every re-auth, because
-  those hand you back the *same* thread;
-- it survives a server restart, since it sits on disk with the rest of the
-  session metadata;
-- it **dies with the thread**. "New session" or **Archive chat** ends it, because
-  a nickname has exactly one live thread and the flag stayed with the old one.
-  No expiry timer, no cleanup step, nothing to remember to switch off.
-
-Scoping is enforced on read *and* on write. A guest whose thread is off doesn't
-receive the curated set at all - the key is absent from the payload rather than
-present and empty, so their picker shows no seam - and a modified client that
-sends a curated `gifId` anyway is refused server-side.
-
-### Seeding a set (CLI)
-
-Bulk curation is command-line only, like chat restore. Copy a folder of gifs onto
-the Pi and point the importer at it; the files can live anywhere, since the
-importer files them by record, not by moving them into a set directory.
-
-```bash
-cd server
-npm run gifs -- list [set]                    # gifId, set, size, tags
-npm run gifs -- import ./drop --set=curated   # hash, store and register a folder
-npm run gifs -- move <gifId> curated          # move between sets
-npm run gifs -- retire <gifId>                # withdraw from the picker
-```
-
-Mind the `--` and the `--set=` form: `npm run` swallows a bare `--set curated`.
-Called directly (`node gif-cli.js import ./drop --set curated`) either form
-works.
-
-`import` is idempotent on bytes - re-running it writes no second file and no
-second catalogue entry. Disallowed types and oversize files are skipped and
-listed at the end. `retire` hides a gif from the picker and **keeps the bytes**:
-every past send of it still renders, the same retain-never-delete rule as
-everywhere else. The running server folds `gifs.jsonl` on every read, so
-`move`/`retire` need no restart - reconnect the chat to refresh a picker that is
-already open.
-
-Keyword search is designed for but not built: every entry carries a `tags` array,
-the fold already understands a `gif-retag` record, and the picker holds the search
-box's slot open. See "Not yet".
-
-## Full-screen media (curated threads only)
-
-While curated is on for a thread, tapping a photo or gif in **that** thread opens
-it full screen. With curated off, images aren't tappable at all - the markup is
-exactly what it was before this existed, no cursor change and no aria label.
-
-It's an **in-page overlay**, deliberately not the platform full-screen API and
-not a new tab:
-
-- The **URL never changes** - no new path, no `#hash`, no `window.open`. Not
-  navigating is the entire point (see "Not yet" on links below).
-- It fires **no request**: the overlay reuses the same `/api/blob/...` source the
-  thumbnail already loaded.
-- No download link, and long-press save is suppressed (deterrent only, as above).
-- Close it with the ✕, the Escape key, or a tap on the backdrop.
-
-**A long watch will still lock you out, and that's intended.** The viewer doesn't
-suppress the idle timer and doesn't ping to keep the session alive. Watch a gif
-loop for two minutes without touching anything and the client locks exactly as it
-would anywhere else: viewer and chat close together, and you're back on the job
-board. The idle timer is the primary deniability control, and a media viewer
-isn't a good enough reason to poke a hole in it.
-
-## Reactions
-
-Either side can react to any message with one of six fixed emoji: 👍 ❤️ 😂 😮
-😢 🙏. Tap the small `⊕` under a bubble to open the picker. The button is dim
-but always drawn rather than revealed on hover, because hover never fires on a
-phone. Selecting the same emoji again removes it; a different one replaces it.
-Each person gets one reaction per message, and both are shown side by side with
-a faint ring around your own.
-
-The six are enforced server-side (`REACTIONS` in `store.js`); anything else is
-dropped, so a modified client can't inject an arbitrary emoji. Reactions are
-append-only control records, the same pattern the attachment archive/restore
-tombstones already use: nothing is ever rewritten, and a malformed, orphaned,
-or outright corrupt record is skipped - message text and attachments always
-render regardless.
-
-A reaction is deliberately **not** a message. It doesn't advance the 60-minute
-session clock and doesn't flip the green icons, so a stale thread can't be kept
-alive, or a signal raised, by tapping an emoji.
-
 ## Tests
 
 ```bash
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
                         # 60-min window, blob guard + dedup, attachment/reaction
                         # tombstone fold, gif catalogue fold, curated scoping,
+                        # reply quote snapshots,
                         # inspector grouping + read-only guarantee
 ```
 
-The curated scoping tests drive the real server over real WebSockets, because
-which sets a caller may see depends on their token, not on any one module. The
-full-screen viewer has no server surface and this repo has no UI harness, so it's
-verified by hand - the walkthrough is a skipped test in `server/test.js`, next to
-everything else that gets checked.
+The curated scoping and reply tests drive the real server over real WebSockets,
+because what a caller may see or quote depends on their token, not on any one
+module. The quote tests are there to pin the two things a unit test of `store.js`
+alone would miss: that the snapshot comes from the stored record rather than the
+sender's payload, and that a guest cannot quote a message in another thread.
+
+What the server can't check is layout, so the UI side is verified in a browser at
+320px and 390px portrait: the composer fits with nothing clipped, a reply
+round-trips with its quote, tapping a quote jumps and flashes, a photo opens full
+screen with curated off, and copy works on a non-secure origin (the
+`execCommand` path, which is the one the Pi actually uses). This repo has no UI
+harness to keep, so the walkthrough lives as a skipped test in `server/test.js`,
+next to everything else that gets checked.
 
 The inspector tests (`server/inspector/inspector.test.js`) spawn the real
 inspector process against a seeded data directory and drive it over HTTP. The
@@ -441,9 +502,9 @@ rather than by reading the code.
 
 ## Deploy on the Pi (and the one real security control)
 
-The app runs plain HTTP — passcode and messages are **cleartext on the wire**.
+The app runs plain HTTP - passcode and messages are **cleartext on the wire**.
 That's fine for LAN, but exposing the port to the internet means anyone on the
-path can read everything. **Put it behind a Cloudflare Tunnel** — free HTTPS,
+path can read everything. **Put it behind a Cloudflare Tunnel** - free HTTPS,
 hides your home IP, no port-forwarding, and **no code changes**:
 
 ```bash
@@ -492,21 +553,86 @@ Timestamps are stored as epoch millis and rendered with
 `toLocaleTimeString()`, so everyone sees their own device's timezone. There is
 no timezone code anywhere.
 
+## Signal lamps in the footer
+
+Two small dots in the bottom row of the job board - blue at the left edge, pink
+at the right. Tap one and it glows for both of you. Tap it again and it goes
+out. That is the whole feature: the cheapest thing you can say in this app.
+
+Unlike everything else here, the lamps need **no passcode**. That is the point -
+they exist for the gesture that isn't worth a conversation, and a passcode would
+make it one. Which means, plainly: **anyone who can load the page can flip
+them**, including a stranger who found the port. There is no ownership, so
+either of you can also switch off a lamp the other one lit.
+
+Off is a muted grey dot - findable if you know it's there, unremarkable if you
+don't. On is a coloured dot with a halo and a slow pulse, meant to be caught out
+of the corner of your eye. The tap target is 44px square around a 10px dot, so
+it works with a thumb; the dot itself stays small enough to pass as footer
+punctuation. The 3-click passcode trigger still sits between them and is
+unaffected.
+
+State gets around the way the unread signals do: the two bits are **injected
+into `index.html` at serve time**, so a freshly loaded page makes no request to
+find out. After that:
+
+- tap -> one `POST`
+- tab comes back to the foreground -> one `GET`
+- page sitting in the background -> nothing at all
+
+There is no timer and no polling. A page you left open and never touched will go
+stale until you touch it, which was the accepted trade for a cover site that
+never phones home on its own.
+
+On disk, `server/data/lamps.json` holds current state and
+`server/data/lamps.jsonl` is an append-only log of every transition. A log row
+is `{ lamp, on, ts }` and nothing else - no IP, no user agent, no fingerprint.
+Either of you can flip a lamp without identifying yourself, and the log is safe
+to read out loud: it says a lamp changed, never who changed it. A tap that
+changes nothing isn't logged, so the log reads as a history rather than a stream
+of duplicates.
+
+Read it back on the Pi:
+
+```bash
+cd server
+npm run lamps           # current state of both lamps
+npm run lamps log       # transitions, newest first
+npm run lamps log 200   # more of them
+```
+
+The endpoint behind the lamps (`/api/prefs`) is the **one unauthenticated route
+in the service**, and it is made uninteresting rather than hidden: it carries two
+booleans that are already in the markup of any page you loaded, names no lamp or
+colour or person, 404s any key that isn't one of the two, and is rate limited to
+30 writes a minute. There is no path from it to a thread, a transcript, a token,
+or a nickname - `lamps.js` shares no state with the chat at all.
+
 ## Secrecy model — be clear-eyed
 
 Everything except the tunnel is **deniability, not security**: 3-click trigger,
 no URL change, date-formula passcode, wrong-code-looks-like-404, chat endpoints
 404 without a token. A determined attacker who guesses the date formula could
 still get in over an exposed port; rate limiting (5/min) slows brute-force. The
-passcode is a swappable `computeCode(date)` — upgrade to HMAC-with-shared-secret
+passcode is a swappable `computeCode(date)` - upgrade to HMAC-with-shared-secret
 in `auth.js` when you want real resistance, no other changes needed.
+
+The **one exception to "everything 404s without a token"** is `/api/prefs`, the
+footer lamps. It answers anonymous requests on purpose. What it can tell a
+stranger is the same two booleans already sitting in the markup of the page they
+just loaded, and what it lets them do is turn a dot on. Everything else still
+404s.
 
 ## Not yet (by design)
 
-**Clickable links in chat.** Left out on purpose: tapping a link navigates away
-from the page, which trips the 2-minute away timer, closes the overlay, and
-discards the token. A feature whose main effect is to end your session isn't
-worth it. URLs still send and receive fine as plain text - copy and paste.
+**Links in chat, as links.** URLs are styled like links and are **not**
+clickable, on purpose: tapping one navigates away from the page, which trips the
+2-minute away timer, closes the overlay, and discards the token. A feature whose
+main effect is to end your session isn't worth it. The 🔗 control beside the
+timestamp copies the URL instead, which is the supported way to open one - paste
+it wherever you like. There is no `<a>` anywhere inside the chat, and
+`MessageBubble.jsx` says so in a comment, because wrapping that styled span in an
+anchor is exactly the "fix" someone will reach for.
 
 The full-screen viewer is the counter-example that proves the rule. Media *can*
 be opened full screen precisely because doing so never navigates: it's a React

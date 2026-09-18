@@ -1,6 +1,8 @@
 import { Link, useLocation } from 'react-router-dom'
 import { BriefcaseIcon, MagnifyingGlassIcon, BellIcon, UserCircleIcon } from '@heroicons/react/24/outline'
 import { MagnifyingGlassIcon as MagnifyingGlassSolid } from '@heroicons/react/24/solid'
+import LampRow from './Lamps'
+import { readSignal } from './signals'
 
 // Job-board cover shell. The footer copyright "·" is the hidden 3-click trigger
 // (onSecret). Nothing here references a chat.
@@ -10,9 +12,9 @@ import { MagnifyingGlassIcon as MagnifyingGlassSolid } from '@heroicons/react/24
 // reflects the moment it was served, same as every other visitor's copy.
 // Absent tags (fail-open: rebuilt index.html, or dev server with no
 // injection) just leave both false - icons render their normal color.
-function readSignal(name) {
-  return document.querySelector(`meta[name="${name}"]`)?.content === 'true'
-}
+//
+// The footer lamps (x-c / x-d) arrive the same way but are NOT read here: they
+// can change after load, so LampRow holds them in state instead of a const.
 const mailWaiting = readSignal('x-a')  // search icon
 const unopened = readSignal('x-b')     // briefcase icon
 
@@ -84,17 +86,20 @@ export default function Layout({ children, onSecret }) {
             </div>
           ))}
         </div>
-        <div className="border-t border-alibaba-gray-700 py-6 text-center text-sm text-alibaba-gray-400">
-          {/* hidden trigger: the middle dot. 3 clicks. */}
-          <p>
-            &copy; 2026 Rolefinder, Inc.{' '}
-            <span
-              onClick={onSecret}
-              className="cursor-default select-none px-1"
-              aria-hidden="true"
-            >·</span>{' '}
-            Privacy · Terms · Sitemap
-          </p>
+        <div className="border-t border-alibaba-gray-700 py-6 text-sm text-alibaba-gray-400">
+          {/* Last row: a lamp at each edge, the copyright between them. */}
+          <LampRow>
+            {/* hidden trigger: the middle dot. 3 clicks. */}
+            <p>
+              &copy; 2026 Rolefinder, Inc.{' '}
+              <span
+                onClick={onSecret}
+                className="cursor-default select-none px-1"
+                aria-hidden="true"
+              >·</span>{' '}
+              Privacy · Terms · Sitemap
+            </p>
+          </LampRow>
         </div>
       </footer>
     </div>

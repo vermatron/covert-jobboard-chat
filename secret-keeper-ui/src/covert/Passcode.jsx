@@ -43,11 +43,11 @@ export default function Passcode({ onEnter, onClose }) {
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={submit}
-        className="w-[92%] max-w-sm rounded-2xl bg-alibaba-gray-900 p-6 text-white shadow-2xl border border-white/10"
+        className="w-[92%] max-w-sm rounded-2xl bg-chat-panel p-6 text-white shadow-2xl border border-white/10"
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-lg font-semibold">{admin ? 'Admin' : 'Enter'}</h2>
-          <button type="button" onClick={onClose} className="text-white/50 hover:text-white">✕</button>
+          <button type="button" onClick={onClose} className="text-chat-muted hover:text-chat-text">✕</button>
         </div>
 
         {!admin && (
@@ -56,7 +56,7 @@ export default function Passcode({ onEnter, onClose }) {
             value={nickname}
             onChange={(e) => setNickname(e.target.value)}
             placeholder="Name"
-            className="mb-3 w-full rounded-lg bg-white/10 px-4 py-3 outline-none placeholder-white/40 focus:bg-white/15"
+            className="mb-3 w-full rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised"
           />
         )}
         <input
@@ -65,7 +65,7 @@ export default function Passcode({ onEnter, onClose }) {
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="Code"
-          className="mb-3 w-full rounded-lg bg-white/10 px-4 py-3 outline-none placeholder-white/40 focus:bg-white/15"
+          className="mb-3 w-full rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised"
         />
 
         {err && <p className="mb-3 text-sm text-red-400">{err}</p>}
@@ -73,7 +73,7 @@ export default function Passcode({ onEnter, onClose }) {
         <button
           type="submit"
           disabled={busy}
-          className="w-full rounded-lg bg-alibaba-orange py-3 font-semibold hover:bg-alibaba-darkOrange disabled:opacity-50"
+          className="w-full rounded-lg bg-chat-accent py-3 font-semibold hover:bg-chat-accentHi disabled:opacity-50"
         >
           {busy ? '…' : 'Continue'}
         </button>
@@ -81,7 +81,7 @@ export default function Passcode({ onEnter, onClose }) {
         <button
           type="button"
           onClick={() => { setAdmin(!admin); setErr('') }}
-          className="mt-4 block w-full text-center text-xs text-white/30 hover:text-white/60"
+          className="mt-4 block w-full text-center text-xs text-white/25 hover:text-white/60"
         >
           {admin ? 'back' : '·'}
         </button>

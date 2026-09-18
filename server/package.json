@@ -8,6 +8,7 @@
     "codes": "node -e \"import('./auth.js').then(a=>{console.log('guest code:',a.computeCode(),'(day*month+year)');console.log('admin password:',a.adminPassword())})\"",
     "chats": "node admin-cli.js",
     "gifs": "node gif-cli.js",
+    "lamps": "node lamp-cli.js",
     "inspect": "node inspector/index.js",
     "test": "node --test"
   },

@@ -10,9 +10,10 @@ import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { FileStore, SIXTY_MIN, REACTIONS } from './store.js'
+import { FileStore, SIXTY_MIN, REACTIONS, REPLY_EXCERPT_MAX } from './store.js'
 import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
+import { LampStore, lampFromWire, BLUE, PINK } from './lamps.js'
 import { computeCode, RateLimiter } from './auth.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -1020,21 +1021,194 @@ test('toggling curated with the guest away lights no cover-site signal', async (
   })
 })
 
+// --- replies: the quote snapshot -------------------------------------------
+// The snapshot is built server-side and denormalised onto the reply's record.
+// These guard the two properties that follow from that: it cannot be dictated by
+// the sender, and an id that resolves to nothing costs the QUOTE, never the
+// message.
+
+const replyOf = (msgs, text) => msgs.find((m) => m.text === text)
+
+test('a reply stores a server-built quote snapshot, flattened and bounded', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+  const long = 'a'.repeat(REPLY_EXCERPT_MAX + 50)
+  const orig = await store.append(s.sessionId, { from: 'guest', text: `line one\n\n  line  two ${long}` }, 1000)
+
+  const snap = await store.replySnapshot(s.sessionId, orig.id)
+  assert.equal(snap.id, orig.id)
+  assert.equal(snap.from, 'guest')
+  assert.equal(snap.media, false)
+  assert.equal(snap.excerpt.length, REPLY_EXCERPT_MAX)
+  assert.equal(snap.excerpt.startsWith('line one line two '), true, 'whitespace is flattened')
+  assert.equal(/\n/.test(snap.excerpt), false)
+
+  const reply = await store.append(s.sessionId, { from: 'admin', text: 'got it', replyTo: snap }, 2000)
+  assert.deepEqual(reply.replyTo, snap)
+  const back = await store.getSession(s.sessionId)
+  assert.deepEqual(replyOf(back, 'got it').replyTo, snap, 'survives the JSONL round trip')
+})
+
+test('quoting an attachment-only message gives an empty excerpt with media:true', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+  const photo = await store.append(s.sessionId, {
+    from: 'guest', text: '', attachments: [{ id: 'att-1', kind: 'image', blobId: 'b1' }],
+  }, 1000)
+
+  const snap = await store.replySnapshot(s.sessionId, photo.id)
+  assert.equal(snap.excerpt, '')
+  assert.equal(snap.media, true, 'so the UI can say "Photo" instead of rendering an empty quote')
+})
+
+test('an unresolvable replyToId drops the quote and keeps the message', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+
+  assert.equal(await store.replySnapshot(s.sessionId, 'no-such-message'), null)
+  assert.equal(await store.replySnapshot(s.sessionId, undefined), null)
+
+  // What the send path then does with that null: append anyway.
+  const rec = await store.append(s.sessionId, { from: 'guest', text: 'still sent', replyTo: null }, 2000)
+  assert.equal(rec.replyTo, null)
+  assert.equal(rec.text, 'still sent')
+})
+
+test('replySnapshot cannot reach across threads', async () => {
+  const store = await tmpStore()
+  const a = await store.createSession('kim', 'Kim', 1000)
+  const b = await store.createSession('lee', 'Lee', 1000)
+  const mine = await store.append(a.sessionId, { from: 'guest', text: 'private' }, 1000)
+
+  assert.equal(await store.replySnapshot(b.sessionId, mine.id), null,
+    'the lookup is scoped to one session, so another thread cannot be quoted')
+  assert.notEqual(await store.replySnapshot(a.sessionId, mine.id), null)
+})
+
+test('messages written before replies existed still load', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+  // Hand-write a record with no replyTo key at all, as older versions did.
+  await fs.appendFile(path.join(store.dir, `${s.sessionId}.jsonl`),
+    JSON.stringify({ id: 'old-1', sessionId: s.sessionId, from: 'admin', text: 'from before', attachments: [], ts: 500 }) + '\n')
+
+  const msgs = await store.getSession(s.sessionId)
+  assert.equal(msgs.length, 1)
+  assert.equal(msgs[0].text, 'from before')
+  assert.equal(msgs[0].replyTo, undefined, 'absent, not invented - the UI renders no quote')
+})
+
+test('a reply is an ordinary message for presence, signals, and resumability', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+
+    const guest = await wsWatch(base, g.token)
+    await settle()
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'the question' }))
+    await settle()
+    const question = admin.last('message').message
+    guest.ws.close() // guest walks away, so an admin reply must light the search icon
+    await settle()
+
+    admin.ws.send(JSON.stringify({
+      type: 'send', sessionId: g.sessionId, text: 'the answer', replyToId: question.id,
+    }))
+    await settle()
+
+    const reply = admin.last('message').message
+    assert.equal(reply.replyTo.id, question.id)
+    assert.equal(reply.replyTo.excerpt, 'the question')
+    assert.equal(reply.replyTo.from, 'guest')
+    assert.deepEqual(await signals(base), { search: true, briefcase: false },
+      'a reply raises the same unread signal any other message would')
+    admin.ws.close()
+  })
+})
+
+test('the quote comes from the stored message, never from the sender payload', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'kim')
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    const guest = await wsWatch(base, g.token)
+    await settle()
+
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'what I really said' }))
+    await settle()
+    const orig = guest.last('message').message
+
+    // A modified client tries to dictate the quote: forged text, forged author,
+    // and an id pointing at a real message. Only the id is honoured.
+    guest.ws.send(JSON.stringify({
+      type: 'send',
+      text: 'see above',
+      replyToId: orig.id,
+      replyTo: { id: orig.id, from: 'admin', excerpt: 'words I never wrote', media: true },
+    }))
+    await settle()
+
+    const reply = guest.last('message').message
+    assert.equal(reply.replyTo.excerpt, 'what I really said')
+    assert.equal(reply.replyTo.from, 'guest')
+    assert.equal(reply.replyTo.media, false)
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('a guest cannot quote another thread, and a reply can still carry an attachment', async () => {
+  await withServer(async (base, dataDir) => {
+    const gif = await seedGif(dataDir, { set: GENERAL, bytes: 'GIF89a-reply', name: 'nod.gif' })
+    const kim = await guestAuth(base, 'kim')
+    const lee = await guestAuth(base, 'lee')
+    const kimWs = await wsWatch(base, kim.token)
+    const leeWs = await wsWatch(base, lee.token)
+    await settle()
+
+    leeWs.ws.send(JSON.stringify({ type: 'send', text: "lee's business" }))
+    await settle()
+    const leeMsg = leeWs.last('message').message
+
+    // Kim names lee's message id. The lookup runs against kim's own session, so
+    // it finds nothing: the quote is dropped and the message still arrives.
+    kimWs.ws.send(JSON.stringify({ type: 'send', text: 'nosy', replyToId: leeMsg.id }))
+    await settle()
+    const nosy = kimWs.last('message').message
+    assert.equal(nosy.text, 'nosy')
+    assert.equal(nosy.replyTo, null)
+
+    // A gif reply in kim's own thread: both the quote and the resolved ref.
+    kimWs.ws.send(JSON.stringify({ type: 'send', gifId: gif.gifId, replyToId: nosy.id }))
+    await settle()
+    const gifReply = kimWs.last('message').message
+    assert.equal(gifReply.replyTo.id, nosy.id)
+    assert.equal(gifReply.replyTo.excerpt, 'nosy')
+    assert.equal(gifReply.attachments.length, 1)
+    assert.equal(gifReply.attachments[0].blobId, gif.blobId)
+    kimWs.ws.close(); leeWs.ws.close()
+  })
+})
+
 // The full-screen viewer is browser-only: no server surface, no store record,
 // nothing over the WS, and this repo has no UI test harness. Asserting on
 // jsdom-rendered markup would test React, not the three properties that matter,
 // each of which is about the browser's own behaviour. So it is verified by hand,
 // and the walkthrough lives here where the rest of the checks are:
 //
-//   1. Curated off: open a thread with a photo or gif in it. Tap the image -
-//      nothing happens. No pointer cursor, no aria-label, no overlay.
-//   2. Curated on (admin: "Curated on" in the thread header): tap the image. It
-//      fills the screen. The URL bar must be unchanged - no #hash, no new path,
-//      no new tab - and the network panel must show no new request, because the
-//      overlay reuses the src the thumbnail already cached.
+//   1. Open any thread with a photo or gif in it, with curated OFF - the viewer
+//      is no longer gated on it. Tap the image: it fills the screen.
+//   2. The URL bar must be unchanged - no #hash, no new path, no new tab - and
+//      the network panel must show no new request, because the overlay reuses
+//      the src the thumbnail already cached.
 //   3. Long-press the full-screen image on a phone: no "Save image" sheet.
 //   4. Close it three ways: the ✕, the Escape key, a tap on the backdrop.
-//   5. Reopen it and walk away. Past IDLE_MS (2 min) the client locks itself:
+//   5. Tap the 🗑 on an image instead: the attachment is removed and the viewer
+//      does NOT open behind the change.
+//   6. Reopen it and walk away. Past IDLE_MS (2 min) the client locks itself:
 //      the viewer AND the chat must both vanish, leaving the job board with
 //      nothing on top of it. This is intended - a long watch is exactly the
 //      case the idle timer exists for, so no keep-alive was added.
@@ -1047,4 +1221,193 @@ test('rate limiter refuses after max attempts in window', () => {
   assert.equal(rl.allow('ip', 2), true)
   assert.equal(rl.allow('ip', 3), false)      // 4th within window blocked
   assert.equal(rl.allow('ip', 1500), true)    // window elapsed, allowed again
+})
+
+// --- Signal lamps -----------------------------------------------------------
+// The lamps are the only unauthenticated write in the service, so the checks
+// below are mostly about boundaries: that an anonymous tap works, that anything
+// other than the two known keys looks like no feature at all, and that none of
+// it can reach the chat.
+
+async function tmpLamps() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lamps-'))
+  return new LampStore(dir).init()
+}
+
+// Reads the injected lamp bits the way a browser would - a separate helper from
+// signals() above so the existing deepEqual assertions keep their exact shape.
+async function lampMeta(base) {
+  const html = await fetch(base + '/').then((r) => r.text())
+  return {
+    blue: /name="x-c" content="true"/.test(html),
+    pink: /name="x-d" content="true"/.test(html),
+  }
+}
+
+const prefsGet = (base) => fetch(base + '/api/prefs').then((r) => r.json())
+
+const prefsPost = (base, k, v) => fetch(base + '/api/prefs', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ k, v }),
+})
+
+test('lamps start off, record each flip, and survive a restart', async () => {
+  const l = await tmpLamps()
+  assert.deepEqual(l.list(), { blue: false, pink: false })
+
+  assert.deepEqual(await l.set(BLUE, true, 1000), { blue: true, pink: false })
+  assert.deepEqual(await l.set(PINK, true, 2000), { blue: true, pink: true })
+  assert.deepEqual(await l.set(BLUE, false, 3000), { blue: false, pink: true })
+
+  // Newest first, one row per actual change.
+  assert.deepEqual(await l.history(), [
+    { lamp: BLUE, on: false, ts: 3000 },
+    { lamp: PINK, on: true, ts: 2000 },
+    { lamp: BLUE, on: true, ts: 1000 },
+  ])
+
+  const reloaded = await new LampStore(l.dir).init()
+  assert.deepEqual(reloaded.list(), { blue: false, pink: true })
+})
+
+test('a tap that changes nothing is not written down', async () => {
+  const l = await tmpLamps()
+  await l.set(BLUE, true, 1000)
+  // Someone idly tapping an already-lit dot, twice.
+  assert.deepEqual(await l.set(BLUE, true, 2000), { blue: true, pink: false })
+  assert.deepEqual(await l.set(BLUE, true, 3000), { blue: true, pink: false })
+  const rows = await l.history()
+  assert.equal(rows.length, 1, 'the log is a history of transitions, not of taps')
+  assert.equal(rows[0].ts, 1000)
+})
+
+test('an unknown lamp is refused and writes nothing at all', async () => {
+  const l = await tmpLamps()
+  assert.equal(await l.set('green', true, 1000), null)
+  assert.deepEqual(l.list(), { blue: false, pink: false })
+  assert.deepEqual(await l.history(), [])
+  assert.equal(lampFromWire('c'), BLUE)
+  assert.equal(lampFromWire('d'), PINK)
+  assert.equal(lampFromWire('a'), null, 'the unread-signal letters are not lamp keys')
+  assert.equal(lampFromWire('__proto__'), null, 'prototype keys are not lamps either')
+})
+
+test('losing lamps.json costs nothing: state rebuilds from the log', async () => {
+  const l = await tmpLamps()
+  await l.set(BLUE, true, 1000)
+  await l.set(PINK, true, 2000)
+  await l.set(PINK, false, 3000)
+  await fs.rm(l.statePath)                       // the cache, not the record
+  const reloaded = await new LampStore(l.dir).init()
+  assert.deepEqual(reloaded.list(), { blue: true, pink: false })
+})
+
+test('one corrupt lamp log row costs that row and nothing else', async () => {
+  const l = await tmpLamps()
+  await l.set(BLUE, true, 1000)
+  await fs.appendFile(l.logPath, '{not json\n')
+  await fs.appendFile(l.logPath, JSON.stringify({ lamp: PINK, on: true, ts: 2000 }) + '\n')
+  await fs.rm(l.statePath)
+  const reloaded = await new LampStore(l.dir).init()
+  assert.deepEqual(reloaded.list(), { blue: true, pink: true })
+  assert.equal((await reloaded.history()).length, 2)
+})
+
+test('anyone can flip a lamp with no token, and everyone sees the same two bits', async () => {
+  await withServer(async (base) => {
+    assert.deepEqual(await prefsGet(base), { c: false, d: false })
+    assert.deepEqual(await lampMeta(base), { blue: false, pink: false })
+
+    // No Authorization header anywhere in this test: that is the feature.
+    const r = await prefsPost(base, 'c', true)
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), { c: true, d: false },
+      'the response is the authoritative state, not an ack')
+
+    assert.deepEqual(await prefsGet(base), { c: true, d: false })
+    // A visitor who has never made a request still gets the state in the page.
+    assert.deepEqual(await lampMeta(base), { blue: true, pink: false })
+
+    await prefsPost(base, 'd', true)
+    assert.deepEqual(await lampMeta(base), { blue: true, pink: true })
+
+    // The same person can turn off a lamp the other person lit - no ownership.
+    await prefsPost(base, 'd', false)
+    assert.deepEqual(await prefsGet(base), { c: true, d: false })
+  })
+})
+
+test('the lamp endpoint 404s anything that is not one of the two bits', async () => {
+  await withServer(async (base) => {
+    await prefsPost(base, 'c', true)
+
+    for (const [k, v] of [
+      ['a', true],          // an unread-signal letter, not a lamp
+      ['e', true],          // probing for a third lamp
+      ['c', 'true'],        // a string, not a boolean
+      ['c', 1],
+      ['c', null],
+      [undefined, true],
+      ['__proto__', true],
+    ]) {
+      const r = await prefsPost(base, k, v)
+      assert.equal(r.status, 404, `k=${String(k)} v=${String(v)} must look like no feature`)
+    }
+
+    // Nothing above was written.
+    assert.deepEqual(await prefsGet(base), { c: true, d: false })
+
+    // A wrong method on the right path is not special-cased: it falls through
+    // to the same SPA fallback any unknown path gets, byte for byte. Asserting
+    // the pair rather than a status code is the point - the thing being checked
+    // is that /api/prefs cannot be distinguished from a path that does not
+    // exist, and the fallback happens to answer 200 with index.html.
+    const [onPrefs, onNothing] = await Promise.all([
+      fetch(base + '/api/prefs', { method: 'DELETE' }),
+      fetch(base + '/api/nothing-here', { method: 'DELETE' }),
+    ])
+    assert.equal(onPrefs.status, onNothing.status)
+    assert.equal(await onPrefs.text(), await onNothing.text())
+  })
+})
+
+test('lamps and the chat share nothing: flipping one lights no unread signal', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, g.token)
+    await settle()
+    gws.close()
+    await settle()
+
+    await prefsPost(base, 'c', true)
+    await prefsPost(base, 'd', true)
+
+    // The lamps moved; the derived unread bits did not.
+    assert.deepEqual(await lampMeta(base), { blue: true, pink: true })
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'a lamp is not a message and must not read as one')
+
+    // And the lamp state is not reachable as a session.
+    const a = await adminAuth(base)
+    const aws = await wsOpen(base, a.token)
+    const inbox = await new Promise((res) => {
+      aws.on('message', (raw) => { const m = JSON.parse(raw); if (m.type === 'inbox') res(m.sessions) })
+    })
+    assert.equal(inbox.length, 1, 'only the real guest thread')
+    assert.equal(inbox[0].nickname, SIGNAL_NICK)
+    aws.close()
+  })
+})
+
+test('lamp taps are rate limited without blocking honest use', async () => {
+  await withServer(async (base) => {
+    // 30/minute: a run of real taps goes through, a script hits the wall.
+    for (let i = 0; i < 30; i++) {
+      const r = await prefsPost(base, i % 2 ? 'c' : 'd', i % 4 < 2)
+      assert.equal(r.status, 200, `tap ${i} is ordinary use and must be allowed`)
+    }
+    const blocked = await prefsPost(base, 'c', true)
+    assert.equal(blocked.status, 404, 'past the budget it looks like no feature')
+  })
 })

@@ -1,0 +1,105 @@
+import { PaperAirplaneIcon, PhotoIcon, XMarkIcon } from '@heroicons/react/24/solid'
+import { GifButton } from './gifs.jsx'
+
+// The composer, shared by GuestChat and AdminInbox.
+//
+// It exists because of a real bug: both chats hand-maintained the same flex row
+// ending in a text "Send" button, and on a 360px phone in portrait that button
+// was pushed off the right edge - the app's primary action, unreachable. The fix
+// is structural, not cosmetic: every control except the text field is a
+// FIXED-SIZE icon button, and the field is the only thing that flexes
+// (`min-w-0 flex-1`, so it can also shrink below its content). At 320px that is
+// 3 x 44px + gaps + padding, leaving the field ~150px - tight, but nothing
+// clips and nothing overflows.
+//
+// Anything a chat does differently stays with that chat: the placeholder, what
+// happens to a picked file (the admin files it under a gif shelf), and what the
+// send payload looks like. There is no branch in here on which chat is hosting.
+export function Composer({
+  text, setText, onSubmit, onPickFile, onToggleGifs, gifsOpen,
+  placeholder, replyTo, self, peerName, onCancelReply, inputRef, fileRef,
+}) {
+  return (
+    <form
+      onSubmit={onSubmit}
+      className="border-t border-chat-line bg-chat-panel px-2 pt-2 sm:px-3"
+      // Keeps the row off the home indicator on a notched phone; the max() means
+      // it is a no-op everywhere else.
+      style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
+    >
+      {replyTo && <ReplyPreview replyTo={replyTo} self={self} peerName={peerName} onCancel={onCancelReply} />}
+      <div className="flex items-center gap-1.5">
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp"
+          onChange={onPickFile}
+          className="hidden"
+        />
+        <IconButton onClick={() => fileRef.current?.click()} label="Attach image">
+          <PhotoIcon className="h-5 w-5" />
+        </IconButton>
+        <GifButton onClick={onToggleGifs} active={gifsOpen} />
+        <input
+          ref={inputRef}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={placeholder}
+          enterKeyHint="send"
+          className="h-11 min-w-0 flex-1 rounded-full bg-chat-surface px-4 text-[15px] text-chat-text outline-none placeholder-chat-muted focus:bg-chat-raised"
+        />
+        <button
+          type="submit"
+          disabled={!text.trim()}
+          aria-label="Send"
+          className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-chat-accent text-white transition-colors hover:bg-chat-accentHi disabled:bg-chat-surface disabled:text-chat-muted"
+        >
+          <PaperAirplaneIcon className="h-5 w-5" />
+        </button>
+      </div>
+    </form>
+  )
+}
+
+// 44px square: the same size for every control in the row, so the layout is
+// predictable at any width and each one is a comfortable touch target.
+function IconButton({ onClick, label, children }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text"
+    >
+      {children}
+    </button>
+  )
+}
+
+// What you are about to reply to. Cancelling clears only the quote - the draft
+// text stays, because throwing away someone's half-typed message to undo a
+// mistapped reply button would be its own bug.
+function ReplyPreview({ replyTo, self, peerName, onCancel }) {
+  const label = replyTo.from === self ? 'You' : peerName
+  return (
+    <div className="mb-2 flex items-stretch gap-2 rounded-xl bg-chat-surface py-1.5 pl-1.5 pr-1">
+      <span className="w-0.5 shrink-0 rounded-full bg-chat-accent" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[11px] font-semibold text-chat-accent">
+          Replying{label ? ` to ${label}` : ''}
+        </p>
+        <p className="truncate text-xs text-chat-muted">
+          {replyTo.text || (replyTo.attachments?.length ? '📷 Photo' : '')}
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={onCancel}
+        aria-label="Cancel reply"
+        className="grid w-8 shrink-0 place-items-center rounded-lg text-chat-muted hover:text-chat-text"
+      >
+        <XMarkIcon className="h-4 w-4" />
+      </button>
+    </div>
+  )
+}

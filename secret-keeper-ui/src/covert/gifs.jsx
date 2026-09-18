@@ -28,13 +28,17 @@ const orderSets = (sets) => Object.keys(sets || {}).sort((a, b) => {
 // Composer trigger. Dim but always drawn, never hover-revealed: hover does not
 // fire on a phone, so a hover-only affordance would be invisible AND untappable
 // there - the same reasoning behind the always-visible reaction ⊕.
+//
+// Sized to the same 44px square as every other control in the composer row, so
+// the row's width is the sum of three fixed buttons plus whatever the text field
+// takes - which is what keeps it inside a 320px screen.
 export function GifButton({ onClick, active }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className={`shrink-0 rounded-full px-3 py-2.5 text-xs font-semibold tracking-wide ${
-        active ? 'bg-white/25 text-white' : 'bg-white/10 text-white/60 hover:bg-white/20 hover:text-white'
+      className={`grid h-11 w-11 shrink-0 place-items-center rounded-full text-[11px] font-bold tracking-wide ${
+        active ? 'bg-chat-raised text-chat-text' : 'bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text'
       }`}
       aria-label="Choose a gif"
       aria-expanded={!!active}
@@ -64,7 +68,7 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
   const shown = gifs.slice(0, limit)
 
   return (
-    <div className="border-t border-white/10 bg-alibaba-gray-800">
+    <div className="border-t border-chat-line bg-chat-panel">
       <div className="flex items-center gap-1 px-3 pt-2">
         {tabs.map((name) => (
           <button
@@ -72,7 +76,7 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
             type="button"
             onClick={() => setTab(name)}
             className={`rounded-full px-3 py-1 text-xs capitalize ${
-              name === tab ? 'bg-white/20 text-white' : 'text-white/50 hover:text-white'
+              name === tab ? 'bg-chat-raised text-chat-text' : 'text-chat-muted hover:text-chat-text'
             }`}
           >
             {name}
@@ -82,7 +86,7 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
         <button
           type="button"
           onClick={onClose}
-          className="rounded-full px-2 py-1 text-sm text-white/50 hover:text-white"
+          className="rounded-full px-2 py-1 text-sm text-chat-muted hover:text-chat-text"
           aria-label="Close gif picker"
         >
           ✕
@@ -93,11 +97,11 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
           are written empty on every catalogue entry and the fold understands a
           retag record, so keyword search can land here without moving either
           the schema or this sheet. */}
-      <div className="px-3 pt-2 text-xs text-white/25">🔍 search coming later</div>
+      <div className="px-3 pt-2 text-xs text-chat-muted/50">🔍 search coming later</div>
 
       <div className="max-h-56 overflow-y-auto p-3">
         {gifs.length === 0 ? (
-          <p className="py-6 text-center text-xs text-white/40">
+          <p className="py-6 text-center text-xs text-chat-muted">
             Nothing here yet. Gifs you send join the {tab} set.
           </p>
         ) : (
@@ -111,7 +115,7 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
               <button
                 type="button"
                 onClick={() => setLimit((n) => n + PAGE)}
-                className="mt-2 w-full rounded-lg bg-white/10 py-1.5 text-xs text-white/70 hover:bg-white/20"
+                className="mt-2 w-full rounded-lg bg-chat-surface py-1.5 text-xs text-chat-muted hover:bg-chat-raised hover:text-chat-text"
               >
                 More ({gifs.length - shown.length} left)
               </button>
