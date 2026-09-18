@@ -29,6 +29,19 @@ export default {
       fontFamily: {
         sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
       },
+      // A lit footer lamp breathes rather than sitting still, which is what
+      // separates "a bulb is on" from "a dot is that colour" at a glance.
+      // Slow and shallow on purpose: fast enough to catch a passing eye,
+      // gentle enough that nobody reads it as an alert.
+      keyframes: {
+        glow: {
+          '0%, 100%': { opacity: '1' },
+          '50%': { opacity: '0.55' },
+        },
+      },
+      animation: {
+        glow: 'glow 3.2s ease-in-out infinite',
+      },
     },
   },
   plugins: [],

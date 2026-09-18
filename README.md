@@ -332,6 +332,61 @@ Timestamps are stored as epoch millis and rendered with
 `toLocaleTimeString()`, so everyone sees their own device's timezone. There is
 no timezone code anywhere.
 
+## Signal lamps in the footer
+
+Two small dots in the bottom row of the job board - blue at the left edge, pink
+at the right. Tap one and it glows for both of you. Tap it again and it goes
+out. That is the whole feature: the cheapest thing you can say in this app.
+
+Unlike everything else here, the lamps need **no passcode**. That is the point -
+they exist for the gesture that isn't worth a conversation, and a passcode would
+make it one. Which means, plainly: **anyone who can load the page can flip
+them**, including a stranger who found the port. There is no ownership, so
+either of you can also switch off a lamp the other one lit.
+
+Off is a muted grey dot - findable if you know it's there, unremarkable if you
+don't. On is a coloured dot with a halo and a slow pulse, meant to be caught out
+of the corner of your eye. The tap target is 44px square around a 10px dot, so
+it works with a thumb; the dot itself stays small enough to pass as footer
+punctuation. The 3-click passcode trigger still sits between them and is
+unaffected.
+
+State gets around the way the unread signals do: the two bits are **injected
+into `index.html` at serve time**, so a freshly loaded page makes no request to
+find out. After that:
+
+- tap -> one `POST`
+- tab comes back to the foreground -> one `GET`
+- page sitting in the background -> nothing at all
+
+There is no timer and no polling. A page you left open and never touched will go
+stale until you touch it, which was the accepted trade for a cover site that
+never phones home on its own.
+
+On disk, `server/data/lamps.json` holds current state and
+`server/data/lamps.jsonl` is an append-only log of every transition. A log row
+is `{ lamp, on, ts }` and nothing else - no IP, no user agent, no fingerprint.
+Either of you can flip a lamp without identifying yourself, and the log is safe
+to read out loud: it says a lamp changed, never who changed it. A tap that
+changes nothing isn't logged, so the log reads as a history rather than a stream
+of duplicates.
+
+Read it back on the Pi:
+
+```bash
+cd server
+npm run lamps           # current state of both lamps
+npm run lamps log       # transitions, newest first
+npm run lamps log 200   # more of them
+```
+
+The endpoint behind the lamps (`/api/prefs`) is the **one unauthenticated route
+in the service**, and it is made uninteresting rather than hidden: it carries two
+booleans that are already in the markup of any page you loaded, names no lamp or
+colour or person, 404s any key that isn't one of the two, and is rate limited to
+30 writes a minute. There is no path from it to a thread, a transcript, a token,
+or a nickname - `lamps.js` shares no state with the chat at all.
+
 ## Secrecy model — be clear-eyed
 
 Everything except the tunnel is **deniability, not security**: 3-click trigger,
@@ -340,6 +395,12 @@ no URL change, date-formula passcode, wrong-code-looks-like-404, chat endpoints
 still get in over an exposed port; rate limiting (5/min) slows brute-force. The
 passcode is a swappable `computeCode(date)` — upgrade to HMAC-with-shared-secret
 in `auth.js` when you want real resistance, no other changes needed.
+
+The **one exception to "everything 404s without a token"** is `/api/prefs`, the
+footer lamps. It answers anonymous requests on purpose. What it can tell a
+stranger is the same two booleans already sitting in the markup of the page they
+just loaded, and what it lets them do is turn a dot on. Everything else still
+404s.
 
 ## Not yet (by design)
 

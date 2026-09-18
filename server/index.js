@@ -11,6 +11,7 @@ import { WebSocketServer } from 'ws'
 import { FileStore, REACTIONS } from './store.js'
 import { BlobStore, TooLarge, BadType } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
+import { LampStore, lampFromWire, toWire } from './lamps.js'
 import {
   computeCode, adminPassword, RateLimiter, TokenStore,
 } from './auth.js'
@@ -28,8 +29,16 @@ const SIGNAL_NICKNAME = (process.env.SIGNAL_NICKNAME || 'friend').toLowerCase()
 const store = await new FileStore(DATA_DIR).init()
 const blobs = await new BlobStore(DATA_DIR).init()
 const catalogue = await new GifCatalogue(DATA_DIR).init()
+const lamps = await new LampStore(DATA_DIR).init()
 const tokens = new TokenStore()
 const limiter = new RateLimiter({ max: 5, windowMs: 60_000 })
+
+// The lamps are the one unauthenticated write in the whole service, so they get
+// their own budget rather than sharing the passcode limiter. Looser, because a
+// limit that trips on honest use would be worse than no lamps at all: flipping
+// a dot a few times while deciding is normal, brute-forcing a 1-bit value with
+// two possible keys is not a threat, and the cost of abuse is a long log file.
+const lampLimiter = new RateLimiter({ max: 30, windowMs: 60_000 })
 
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
@@ -428,6 +437,48 @@ const server = http.createServer(async (req, res) => {
     return createReadStream(found.file).pipe(res)
   }
 
+  // --- Signal lamps: the only unauthenticated endpoint in the service -------
+  //
+  // Every other /api route 404s without a token, so that a port scan cannot
+  // tell the chat exists. This pair cannot work that way: the lamps are tapped
+  // from the cover site by someone who has not entered a passcode, which is
+  // the whole feature. What is possible instead is to make the endpoint
+  // uninteresting rather than hidden:
+  //
+  //  - `/api/prefs` with `{ k, v }` is what a job board's dark-mode switch or
+  //    cookie banner looks like. Nothing in the path, payload, or response
+  //    names a person, a lamp, or a colour.
+  //  - It carries exactly two bits, both already visible in the page's markup
+  //    to anyone who loaded it. Reading it teaches nothing that looking at the
+  //    footer does not.
+  //  - An unknown key 404s like the rest of the service, so probing for a
+  //    third field looks the same as the feature being absent.
+  //  - There is no path from here to a thread, a transcript, a token, or a
+  //    nickname. The lamp store shares no state with the chat.
+  //
+  // What it genuinely costs: the cover site now has one endpoint that answers
+  // an anonymous request, and anyone who finds it can flip a dot. That was
+  // accepted deliberately - see design.md, "What the lamps give up".
+  if (p === '/api/prefs' && req.method === 'GET') {
+    // Fresh per request and never cached, same rule as the injected meta tags.
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    return res.end(JSON.stringify(toWire(lamps.list())))
+  }
+
+  if (p === '/api/prefs' && req.method === 'POST') {
+    if (!lampLimiter.allow(clientKey(req))) return notFound(res)
+    const { k, v } = await readBody(req)
+    const lamp = lampFromWire(k)
+    if (!lamp || typeof v !== 'boolean') return notFound(res) // unknown key looks like no feature
+    const state = await lamps.set(lamp, v, Date.now())
+    if (!state) return notFound(res)
+    // Answer with the authoritative state, not an ack: the client flipped its
+    // dot optimistically on tap, and two people tapping at once must converge
+    // on what the server actually holds rather than on who rendered last.
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    return res.end(JSON.stringify(toWire(state)))
+  }
+
   // Static cover site. Everything not matched above is served from the UI build.
   return serveStatic(p, res)
 })
@@ -458,10 +509,19 @@ function computeSignals() {
 // "Serve-time injection vs an endpoint". Fails open: if the marker below is
 // absent from a rebuilt index.html, the replace is a no-op and the page
 // serves exactly as built, icons in their normal colors.
+//
+// x-a / x-b are derived unread signals (nobody sets them; they fall out of the
+// transcripts). x-c / x-d are the two lamps, which somebody did set on purpose.
+// They ride the same mechanism because it has the same property that mattered
+// for the icons: the state is in the page when it arrives, so a loaded cover
+// site makes no request to find out. The lamps add one request on tap and one
+// when a backgrounded tab wakes up - and nothing on load.
 const SIGNAL_MARKER = '</head>'
 function injectSignals(html) {
   const { mailWaiting, unopened } = computeSignals()
-  const tags = `<meta name="x-a" content="${mailWaiting}"><meta name="x-b" content="${unopened}"></head>`
+  const { c, d } = toWire(lamps.list())
+  const tags = `<meta name="x-a" content="${mailWaiting}"><meta name="x-b" content="${unopened}">`
+    + `<meta name="x-c" content="${c}"><meta name="x-d" content="${d}"></head>`
   return html.includes(SIGNAL_MARKER) ? html.replace(SIGNAL_MARKER, tags) : html
 }
 
