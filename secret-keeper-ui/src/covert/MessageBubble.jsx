@@ -1,0 +1,153 @@
+import { useState } from 'react'
+import { ArrowUturnLeftIcon, LinkIcon, Square2StackIcon, CheckIcon } from '@heroicons/react/24/outline'
+import { Attachments } from './attachments.jsx'
+import { ReactionBar } from './reactions.jsx'
+import { copyText, firstUrl, splitUrls } from './clipboard.js'
+import { fmt } from './time.js'
+
+// One message bubble, shared by GuestChat and AdminInbox. It lives here rather
+// than twice over because the quote block, the copy control, the scroll anchor,
+// and the action row would otherwise each have to be written in both files -
+// which is exactly how the two composers drifted apart until the send button
+// fell off the edge of a phone.
+//
+// `self` is 'guest' | 'admin' - who is reading. `peerName` labels a quote of the
+// other party's message and is optional: the admin knows the guest's nickname,
+// a guest has no name for the admin, so that quote simply carries no label
+// rather than an invented one.
+export function MessageBubble({
+  m, self, token, peerName, highlighted,
+  onReply, onJump, onReact, onDeleteAttachment,
+}) {
+  const own = m.from === self
+  return (
+    // The id is the jump target for a quote tap (see onJump in the chats).
+    <div id={`m-${m.id}`} className={`flex ${own ? 'justify-end' : 'justify-start'}`}>
+      <div
+        className={`group max-w-[78%] px-3 py-2 text-[15px] leading-snug transition-shadow ${
+          own
+            ? 'rounded-2xl rounded-br-md bg-chat-mine'
+            : 'rounded-2xl rounded-bl-md bg-chat-surface'
+        } ${highlighted ? 'ring-2 ring-chat-accent' : ''}`}
+      >
+        {m.replyTo && (
+          <Quote
+            quote={m.replyTo}
+            label={m.replyTo.from === self ? 'You' : peerName}
+            own={own}
+            onJump={() => onJump?.(m.replyTo.id)}
+          />
+        )}
+        {m.text && <MessageText text={m.text} own={own} />}
+        <Attachments attachments={m.attachments} token={token} onDelete={onDeleteAttachment} />
+        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+          <span className="text-[10px] text-white/55">{fmt(m.ts)}</span>
+          <ReactionBar
+            reactions={m.reactions}
+            self={self}
+            onReact={(emoji) => onReact(m.id, emoji)}
+          />
+          {onReply && (
+            <IconAction onClick={() => onReply(m)} label="Reply to this message">
+              <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
+            </IconAction>
+          )}
+          {/* Nothing to copy out of an image-only bubble, so no control on one. */}
+          {m.text && <CopyAction text={m.text} />}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// The quote a reply carries. Everything shown here comes from the server-built
+// snapshot on the record, so it renders with no lookup and cannot be forged by a
+// modified client.
+//
+// `own` only picks the accent: the accent blue is close to the own-bubble blue,
+// so inside one it would be a blue mark on a blue field. White at reduced
+// opacity reads on both.
+function Quote({ quote, label, own, onJump }) {
+  return (
+    <button
+      type="button"
+      onClick={onJump}
+      className="mb-1.5 flex w-full items-stretch gap-2 rounded-lg bg-black/25 py-1 pl-1.5 pr-2 text-left hover:bg-black/35"
+    >
+      <span className={`w-0.5 shrink-0 rounded-full ${own ? 'bg-white/70' : 'bg-chat-accent'}`} />
+      <span className="min-w-0 flex-1">
+        {label && (
+          <span className={`block text-[11px] font-semibold ${own ? 'text-white/85' : 'text-chat-accent'}`}>
+            {label}
+          </span>
+        )}
+        <span className="block truncate text-xs text-white/65">
+          {quote.excerpt || (quote.media ? '📷 Photo' : '…')}
+        </span>
+      </span>
+    </button>
+  )
+}
+
+// URLs get link styling and NO href, deliberately. An <a> without a target
+// navigates the SPA away and takes the chat with it; one with target="_blank"
+// backgrounds the tab, which fires visibilitychange and starts AWAY_MS - two
+// minutes later you are locked out. Copying the link is the supported way to
+// open it, which is what the 🔗 control beside the timestamp is for. Do not
+// "fix" this by wrapping it in an anchor.
+//
+// Styled white inside an own bubble for the same contrast reason as the quote:
+// accent-on-accent was legible in a screenshot and not on a phone in daylight.
+function MessageText({ text, own }) {
+  const link = own
+    ? 'text-white underline decoration-white/60'
+    : 'text-chat-accent underline decoration-chat-accent/50'
+  return (
+    <p className="whitespace-pre-wrap break-words">
+      {splitUrls(text).map((part, i) =>
+        part.url
+          ? <span key={i} className={link}>{part.value}</span>
+          : <span key={i}>{part.value}</span>,
+      )}
+    </p>
+  )
+}
+
+// Same reasoning as the reaction ⊕ and the gif button: dim but always drawn,
+// never hover-revealed, because hover never fires on a phone.
+function IconAction({ onClick, label, children, active }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      className={`rounded-full p-0.5 ${active ? 'text-chat-accent' : 'text-white/45 hover:text-white/90'}`}
+    >
+      {children}
+    </button>
+  )
+}
+
+// Copies the first URL in the message when there is one - "easy copy link" - and
+// the whole message otherwise. The tick is a confirmation, not state: copyText
+// returns false when even the fallback failed, and then nothing changes.
+function CopyAction({ text }) {
+  const [done, setDone] = useState(false)
+  const url = firstUrl(text)
+
+  async function copy() {
+    if (!await copyText(url || text)) return
+    setDone(true)
+    setTimeout(() => setDone(false), 1200)
+  }
+
+  return (
+    <IconAction onClick={copy} active={done} label={url ? 'Copy link' : 'Copy message'}>
+      {done
+        ? <CheckIcon className="h-3.5 w-3.5" />
+        : url
+          ? <LinkIcon className="h-3.5 w-3.5" />
+          : <Square2StackIcon className="h-3.5 w-3.5" />}
+    </IconAction>
+  )
+}

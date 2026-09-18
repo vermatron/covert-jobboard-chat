@@ -227,7 +227,12 @@ wss.on('connection', (ws, req, auth) => {
           if (!ref) return
           attachments = [ref]
         }
-        const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments }, Date.now())
+        // A quote is built from the stored message, never from the payload. An
+        // unresolvable id drops the QUOTE, not the message - losing what someone
+        // typed because the message they answered went away is the worse
+        // failure (same posture as getSession skipping one corrupt line).
+        const replyTo = await store.replySnapshot(m.sessionId, m.replyToId)
+        const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments, replyTo }, Date.now())
         // A guest sitting in the thread reads this the moment it lands, so the
         // search icon must not claim it is waiting for them.
         if (guestIsLive(m.sessionId)) await store.markGuestSeen(m.sessionId, Date.now())
@@ -301,7 +306,11 @@ wss.on('connection', (ws, req, auth) => {
         if (!ref) return
         attachments = [ref]
       }
-      const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments }, Date.now())
+      // Scoped to the bound sessionId, so a replyToId belonging to another
+      // thread simply isn't found and the quote is dropped. m.sessionId, if
+      // present, is ignored - same rule as 'react' below.
+      const replyTo = await store.replySnapshot(sessionId, m.replyToId)
+      const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments, replyTo }, Date.now())
       // Only if the admin has THIS thread open - a connected admin looking at
       // someone else's thread has not seen this, and the briefcase should stay
       // green for them.
