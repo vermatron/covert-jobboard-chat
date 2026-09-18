@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { XMarkIcon } from '@heroicons/react/24/outline'
 import { useChatSocket } from './useChatSocket'
-import { uploadFile, Attachments } from './attachments.jsx'
-import { ReactionBar } from './reactions.jsx'
-import { GifButton, GifPicker } from './gifs.jsx'
+import { uploadFile } from './attachments.jsx'
+import { GifPicker } from './gifs.jsx'
+import { MessageBubble } from './MessageBubble.jsx'
+import { Composer } from './Composer.jsx'
 import { fmt, roundToQuarterHour } from './time.js'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
@@ -13,12 +15,16 @@ export default function GuestChat({ session, setSession, onLock }) {
   const [seenAt, setSeenAt] = useState(0) // guest's prior "last seen" ts
   const [adminLastLoginAt, setAdminLastLoginAt] = useState(null) // null = never recorded
   // Whether the admin has switched the curated set on for this thread. Drives
-  // both the extra picker tab and whether media opens full screen.
+  // the extra picker tab.
   const [curatedActive, setCuratedActive] = useState(false)
   const [gifSets, setGifSets] = useState(null) // { general: [...], curated?: [...] }
   const [showGifs, setShowGifs] = useState(false)
+  const [replyTo, setReplyTo] = useState(null) // message being answered, local until sent
+  const [highlightId, setHighlightId] = useState(null) // flashed after a quote jump
   const fileRef = useRef(null)
+  const inputRef = useRef(null)
   const endRef = useRef(null)
+  const flashTimer = useRef(null)
 
   const onEvent = useCallback((ev) => {
     if (ev.type === 'history') {
@@ -46,12 +52,30 @@ export default function GuestChat({ session, setSession, onLock }) {
   const { ready, send } = useChatSocket(session.token, onEvent)
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages])
+  useEffect(() => () => clearTimeout(flashTimer.current), []) // no stray flash after unmount
+
+  // Tapping a quote brings the original into view. Everything is already in the
+  // document (the guest loads the whole thread), so this is a scroll, not a
+  // fetch - and deliberately not a URL fragment, which would touch history.
+  function jumpTo(id) {
+    document.getElementById(`m-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    setHighlightId(id)
+    clearTimeout(flashTimer.current)
+    flashTimer.current = setTimeout(() => setHighlightId(null), 1400)
+  }
+
+  function startReply(m) {
+    setReplyTo(m)
+    inputRef.current?.focus()
+  }
 
   function submit(e) {
     e.preventDefault()
     if (!text.trim()) return
-    send({ type: 'send', text: text.trim() })
+    // Only the id travels; the server builds the quote from its own record.
+    send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })
     setText('')
+    setReplyTo(null)
   }
 
   async function pickFile(e) {
@@ -59,7 +83,10 @@ export default function GuestChat({ session, setSession, onLock }) {
     e.target.value = '' // allow re-picking the same file
     if (!file) return
     const meta = await uploadFile(session.token, file)
-    if (meta) send({ type: 'send', text: '', attachments: [meta] })
+    if (meta) {
+      send({ type: 'send', text: '', attachments: [meta], replyToId: replyTo?.id })
+      setReplyTo(null)
+    }
   }
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', attachId })
@@ -74,7 +101,8 @@ export default function GuestChat({ session, setSession, onLock }) {
   // Send by reference: the server resolves the gifId and builds the attachment
   // ref itself, so nothing about the gif is trusted from here.
   function pickGif(gif) {
-    send({ type: 'send', gifId: gif.gifId })
+    send({ type: 'send', gifId: gif.gifId, replyToId: replyTo?.id })
+    setReplyTo(null)
     setShowGifs(false)
   }
 
@@ -86,50 +114,59 @@ export default function GuestChat({ session, setSession, onLock }) {
     if (!res.ok) return
     const data = await res.json()
     setMessages([])
+    setReplyTo(null)
     setSession({ ...session, token: data.token, sessionId: data.sessionId })
   }
 
   return (
-    <div className="fixed inset-0 z-40 flex flex-col bg-alibaba-gray-900 text-white">
-      <header className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-        <div>
-          <p className="font-semibold">{session.nickname}</p>
-          <p className="text-xs text-white/40">
+    <div className="fixed inset-0 z-40 flex flex-col bg-chat-bg text-chat-text">
+      <header className="flex items-center justify-between gap-2 border-b border-chat-line bg-chat-panel px-3 py-2.5">
+        <div className="min-w-0">
+          <p className="truncate font-semibold">{session.nickname}</p>
+          <p className="text-xs text-chat-muted">
             {ready ? 'connected' : 'connecting…'}
             {adminLastLoginAt && <span> · {fmt(roundToQuarterHour(adminLastLoginAt))}</span>}
           </p>
         </div>
-        <div className="flex gap-2">
-          <button onClick={newSession} className="rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20">New session</button>
-          <button onClick={onLock} className="rounded-lg bg-white/10 px-3 py-1.5 text-sm hover:bg-white/20">Close</button>
+        {/* Compact enough to leave the nickname room on a narrow phone: one
+            short label and one icon, not two text buttons. */}
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            onClick={newSession}
+            className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-chat-muted hover:bg-chat-raised hover:text-chat-text"
+          >
+            New
+          </button>
+          <button
+            onClick={onLock}
+            aria-label="Close chat"
+            className="grid h-9 w-9 place-items-center rounded-full bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text"
+          >
+            <XMarkIcon className="h-5 w-5" />
+          </button>
         </div>
       </header>
 
-      <div className="flex-1 space-y-2 overflow-y-auto px-4 py-4">
+      <div className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
         {messages.map((m, i) => (
           <div key={m.id}>
             {i === unreadIdx && (
-              <div className="my-3 flex items-center gap-2 text-xs text-alibaba-orange">
-                <span className="h-px flex-1 bg-alibaba-orange/40" />
+              <div className="my-3 flex items-center gap-2 text-xs text-chat-accent">
+                <span className="h-px flex-1 bg-chat-accent/40" />
                 New messages
-                <span className="h-px flex-1 bg-alibaba-orange/40" />
+                <span className="h-px flex-1 bg-chat-accent/40" />
               </div>
             )}
-            <div className={`flex ${m.from === 'guest' ? 'justify-end' : 'justify-start'}`}>
-              <div className={`max-w-[75%] rounded-2xl px-4 py-2 ${m.from === 'guest' ? 'bg-alibaba-orange' : 'bg-white/10'}`}>
-                {m.text}
-                <Attachments attachments={m.attachments} token={session.token} onDelete={deleteAttachment} fullscreen={curatedActive} />
-                {/* Orange is a bright bg - white/40 is ~1.5:1 there, so lean
-                    darker on own messages and lighter on the dark bubble. */}
-                <p className={`mt-0.5 text-[10px] ${m.from === 'guest' ? 'text-black/50' : 'text-white/40'}`}>{fmt(m.ts)}</p>
-                <ReactionBar
-                  reactions={m.reactions}
-                  self="guest"
-                  own={m.from === 'guest'}
-                  onReact={(emoji) => react(m.id, emoji)}
-                />
-              </div>
-            </div>
+            <MessageBubble
+              m={m}
+              self="guest"
+              token={session.token}
+              highlighted={highlightId === m.id}
+              onReply={startReply}
+              onJump={jumpTo}
+              onReact={react}
+              onDeleteAttachment={deleteAttachment}
+            />
           </div>
         ))}
         <div ref={endRef} />
@@ -144,18 +181,20 @@ export default function GuestChat({ session, setSession, onLock }) {
         />
       )}
 
-      <form onSubmit={submit} className="flex items-center gap-2 border-t border-white/10 p-3">
-        <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" onChange={pickFile} className="hidden" />
-        <button type="button" onClick={() => fileRef.current?.click()} className="shrink-0 rounded-full bg-white/10 px-3 py-2.5 text-lg hover:bg-white/20" aria-label="Attach image">📎</button>
-        <GifButton onClick={toggleGifs} active={showGifs} />
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder="Message"
-          className="flex-1 rounded-full bg-white/10 px-4 py-2.5 outline-none placeholder-white/40"
-        />
-        <button className="rounded-full bg-alibaba-orange px-5 font-semibold hover:bg-alibaba-darkOrange">Send</button>
-      </form>
+      <Composer
+        text={text}
+        setText={setText}
+        onSubmit={submit}
+        onPickFile={pickFile}
+        onToggleGifs={toggleGifs}
+        gifsOpen={showGifs}
+        placeholder="Message"
+        replyTo={replyTo}
+        self="guest"
+        onCancelReply={() => setReplyTo(null)}
+        inputRef={inputRef}
+        fileRef={fileRef}
+      />
     </div>
   )
 }
