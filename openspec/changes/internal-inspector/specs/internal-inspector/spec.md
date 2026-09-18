@@ -132,14 +132,26 @@ was used.
 - **WHEN** a blob has a catalogue entry
 - **THEN** the image's detail shows its set, its `gifId`, who added it, and when
 
-### Requirement: The inspector is loopback-bound and password-gated
+### Requirement: The inspector is reachable only from a private network, and is password-gated
 
-Access SHALL require both that the request originate from the machine running the
-inspector and that the operator authenticate.
+Access SHALL require both that the request originate from a private network and
+that the operator authenticate.
 
-#### Scenario: Bound to loopback with no override
-- **WHEN** the inspector starts
-- **THEN** it listens on `127.0.0.1` only, and no environment variable or flag can change the bind address
+#### Scenario: Loopback by default
+- **WHEN** the inspector starts with no `INSPECTOR_HOST` set
+- **THEN** it listens on `127.0.0.1` only, and no other machine can reach the port
+
+#### Scenario: Opened to a LAN on purpose
+- **WHEN** the operator sets `INSPECTOR_HOST` (for example `0.0.0.0` or the machine's own LAN address)
+- **THEN** it binds that address, prints every private URL it can be reached on, and states that the port is open and unencrypted
+
+#### Scenario: A caller off the private network is refused whatever the bind says
+- **WHEN** a request arrives whose socket address is not loopback, RFC1918, v4 link-local, or v6 unique-local or link-local
+- **THEN** it is answered 403 before routing, and the refusal is logged; the check reads the socket address only, so an `X-Forwarded-For` header cannot defeat it
+
+#### Scenario: An open bind with the default password refuses to start
+- **WHEN** `INSPECTOR_HOST` is set to a non-loopback address and `ADMIN_PASSWORD` is unset, so the login would be the repository's dev default
+- **THEN** the inspector prints the reason, exits non-zero, and binds nothing
 
 #### Scenario: Unauthenticated requests get no data
 - **WHEN** a request without a valid session cookie asks for the overview, a person's timeline, or a blob

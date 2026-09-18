@@ -56,16 +56,22 @@ serves nothing else.
   when, in which thread, and whether that send was deleted. Driven from the blob
   bag rather than from the messages, so **unreferenced bytes surface** - the
   input `prune-archived` needs.
-- **Isolated from the main flow.** Own port (`INSPECTOR_PORT`, default 8081),
-  bound to `127.0.0.1` with no env override, own process, no shared state, no
-  new dependencies, no WebSocket, no static serving, no SPA fallback. The cover
-  site does not link to it and the main server does not know it exists.
-- **Loopback bind AND a password, both.** The bind keeps it off the network the
-  cover site is exposed on; `ADMIN_PASSWORD` (the same one, timing-safe compared,
-  rate-limited with the existing `RateLimiter`) keeps anything else with a shell
-  on the box from reading every conversation over a plain GET. Sessions are an
-  in-memory sliding 30-minute cookie, so stopping the process logs you out and
-  nothing about who looked at what is written down.
+- **Isolated from the main flow.** Own port (`INSPECTOR_PORT`, default 8081), own
+  process, no shared state, no new dependencies, no WebSocket, no static serving,
+  no SPA fallback. The cover site does not link to it and the main server does not
+  know it exists.
+- **A private network AND a password, both.** The bind is `127.0.0.1` by default;
+  `INSPECTOR_HOST` opens it to a LAN, because the archive lives on a Pi and the
+  screen you read it on is a phone on the same wifi. Opening the bind retires it
+  as a control, so three others take over: every caller's socket address must be
+  private (RFC1918, link-local, v6 unique-local) or it gets 403 before routing;
+  an open bind with the dev-default password exits 1 rather than putting every
+  conversation on the wifi behind a password published in this repo; and the
+  variable has to be set on the command line that starts it. `ADMIN_PASSWORD`
+  (the same one, timing-safe compared, rate-limited with the existing
+  `RateLimiter`) is the gate in either mode. Sessions are an in-memory sliding
+  30-minute cookie, so stopping the process logs you out and nothing about who
+  looked at what is written down.
 - **Honest status codes**, unlike the cover site's 404-as-camouflage. This port
   is loopback-only, so pretending a feature is absent buys no deniability and
   only makes a mistyped password harder to diagnose.
@@ -97,8 +103,9 @@ serves nothing else.
   - **Any write.** No restore, no un-archive, no delete. Restore stays in
     `admin-cli.js`; a read-only tool that grows one write button is no longer a
     read-only tool.
-  - **Remote access.** No bind address option, no tunnel, no auth token in a URL.
-    Look at it on the machine that holds the data.
+  - **Access from outside the house.** No tunnel, no auth token in a URL, no
+    public bind. `INSPECTOR_HOST` reaches your own LAN and the private-caller
+    check refuses anything further; over the internet, use an SSH forward.
   - **Full-text search across transcripts.** The filters are per-person and
     per-image. Search is worth doing once there is enough history to need it.
   - **Pruning unreferenced blobs.** This change surfaces them; deciding to

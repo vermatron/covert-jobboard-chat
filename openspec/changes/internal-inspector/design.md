@@ -40,7 +40,9 @@ This change adds the reading, and the design question is almost entirely
 **Non-goals**
 - **Writes of any kind.** Not restore, not un-archive, not delete. Restore stays
   in `admin-cli.js`.
-- **Remote access.** No bind-address option, no tunnel, no token-in-URL.
+- **Access from outside the private network.** No tunnel, no token-in-URL, no
+  public bind. `INSPECTOR_HOST` goes as far as the LAN; an SSH forward covers the
+  rest.
 - **Being always on.** Started by hand, stopped when done.
 - **Full-text search across transcripts.** Filters only, until there is enough
   history to need more.
@@ -152,7 +154,7 @@ it was handed. It reuses `read()` per candidate so the id-shape and MIME
 allowlist guards are the app's own, and it skips `.tmp-*` in-flight uploads for
 the same reason `read()` cannot resolve them.
 
-### 5. Loopback bind and a password, not either alone
+### 5. A private network and a password, not either alone
 
 | | Loopback only | Password only | Both |
 |---|---|---|---|
@@ -160,13 +162,39 @@ the same reason `read()` cannot resolve them.
 | Readable by another process/user on the box | yes | no | **no** |
 | Survives a future `--host` mistake | no | yes | **partly** |
 
-Each alone leaves a real hole. The bind is the structural control, so `HOST` is a
-constant with no env override - an env var here would be a way to publish every
-archived conversation on the same machine that already exposes a port to the
-internet. The password is the local control, and it reuses `ADMIN_PASSWORD`
-rather than adding a third secret: same person, same trust level, one thing to
-set. Comparison is `timingSafeEqual` over sha256 digests so it cannot be timed
-for length, and the existing `RateLimiter` caps attempts.
+Each alone leaves a real hole, so the default is both: bound to `127.0.0.1`, and
+a password on top.
+
+Loopback alone turned out to be too strict to be the only option. The archive
+lives on a Pi and the screen you want to read it on is a phone or a laptop on the
+same wifi, and an SSH forward does not exist on a phone. So `INSPECTOR_HOST`
+opens the bind, with the default unchanged and three compensating controls,
+because opening the bind retires the control that was keeping this off the
+internet:
+
+- **The caller's address must be private** (RFC1918, v4 link-local, v6
+  unique-local or link-local), checked before routing, from the socket rather
+  than from `X-Forwarded-For`. This is what survives a mistake made elsewhere: a
+  port forwarded on the router, or a tunnel aimed at the wrong number, still
+  cannot serve someone off the LAN. CGNAT space (`100.64/10`) is deliberately not
+  private here, because that range reaches Tailscale and "my VPN can see it" is a
+  different decision than "my house can see it".
+- **The dev-default password is refused, not warned about.** An open bind with
+  `ADMIN_PASSWORD` unset would put every conversation ever held on the wifi
+  behind a password published in this repo, so that combination exits 1.
+- **Opening it is per-start.** The variable has to be on the command line that
+  starts the process; there is no config file and nothing persists it.
+
+What this does not buy is confidentiality on the wire. It is plain HTTP, so an
+open bind means anyone who can read the wifi can read the archive as it is
+browsed. That is the same posture the chat has on the LAN, the SSH forward is
+still there for when it matters, and the README says so rather than implying the
+LAN is safe.
+
+The password reuses `ADMIN_PASSWORD` rather than adding a third secret: same
+person, same trust level, one thing to set. Comparison is `timingSafeEqual` over
+sha256 digests so it cannot be timed for length, and the existing `RateLimiter`
+caps attempts.
 
 Sessions are an in-memory `Map` with a sliding 30-minute expiry, matching
 `TokenStore`'s posture: stopping the process logs you out, and nothing about who

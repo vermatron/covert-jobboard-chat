@@ -20,6 +20,7 @@ import { FileStore } from '../store.js'
 import { BlobStore } from '../blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from '../gifs.js'
 import { openReadOnly, ReadOnlyViolation, MissingDataDir } from './readonly.js'
+import { isPrivate, bindIsOpen } from './net.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ENTRY = path.join(__dirname, 'index.js')
@@ -104,14 +105,16 @@ async function diskState(dir) {
 
 // Spawn the inspector, log in, and hand the test a fetch that carries the
 // session cookie. Also asserts the process bound loopback only.
-async function withInspector(fixture, fn) {
+async function withInspector(fixture, fn, extraEnv = {}) {
   const port = 30000 + Math.floor(Math.random() * 10000)
   const child = spawn(process.execPath, [ENTRY], {
-    env: { ...process.env, INSPECTOR_PORT: String(port), DATA_DIR: fixture.dir, ADMIN_PASSWORD: PW },
+    env: { ...process.env, INSPECTOR_PORT: String(port), DATA_DIR: fixture.dir, ADMIN_PASSWORD: PW, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let stderr = ''
+  let stdout = ''
   child.stderr.on('data', (c) => { stderr += c })
+  child.stdout.on('data', (c) => { stdout += c })
   const base = `http://127.0.0.1:${port}`
   try {
     for (let i = 0; i < 60; i++) {
@@ -133,7 +136,7 @@ async function withInspector(fixture, fn) {
       if (r.status === 302 && set) cookie = set.split(';')[0]
       return r
     }
-    await fn({ base, call, login, stderr: () => stderr })
+    await fn({ base, call, login, stderr: () => stderr, stdout: () => stdout })
   } finally {
     child.kill()
   }
@@ -435,4 +438,87 @@ test('inspector: read-only stores refuse every write', async () => {
 test('inspector: openReadOnly rejects a directory with no sessions.json', async () => {
   const empty = await fs.mkdtemp(path.join(os.tmpdir(), 'inspector-nodata-'))
   await assert.rejects(() => openReadOnly(empty), MissingDataDir)
+})
+
+// --- the bind, and what guards it once it is opened -------------------------
+
+test('inspector: address rules classify the shapes Node actually hands back', () => {
+  // v4-mapped v6 and scoped v6 are the two that a plain string compare gets wrong.
+  assert.equal(isPrivate('::ffff:192.168.1.40'), true, 'phone on the wifi')
+  assert.equal(isPrivate('fe80::1%eth0'), true, 'scoped v6 link-local')
+  for (const a of ['127.0.0.1', '::1', '10.0.0.5', '172.16.0.1', '172.31.255.254',
+    '192.168.1.1', '169.254.1.1', 'fd00::1']) {
+    assert.equal(isPrivate(a), true, a)
+  }
+  for (const a of ['8.8.8.8', '172.15.0.1', '172.32.0.1', '192.167.1.1',
+    '100.64.0.1', '2606:4700::1', '', undefined]) {
+    assert.equal(isPrivate(a), false, String(a))
+  }
+
+  // What counts as "other machines can reach this".
+  assert.equal(bindIsOpen('127.0.0.1'), false)
+  assert.equal(bindIsOpen('::1'), false)
+  assert.equal(bindIsOpen('0.0.0.0'), true)
+  assert.equal(bindIsOpen('::'), true)
+  assert.equal(bindIsOpen('192.168.1.40'), true)
+})
+
+test('inspector: it binds loopback unless INSPECTOR_HOST says otherwise', async () => {
+  const fx = await seed()
+  await withInspector(fx, async ({ stdout }) => {
+    assert.match(stdout(), /on http:\/\/127\.0\.0\.1:/)
+    assert.doesNotMatch(stdout(), /reachable on this network/,
+      'the default must not announce a LAN address, because it has none')
+  })
+})
+
+test('inspector: an open bind with the dev-default password refuses to start', async () => {
+  const fx = await seed()
+  const child = spawn(process.execPath, [ENTRY], {
+    env: { ...process.env, INSPECTOR_PORT: '39998', DATA_DIR: fx.dir,
+      INSPECTOR_HOST: '0.0.0.0', ADMIN_PASSWORD: '' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let err = ''
+  child.stderr.on('data', (c) => { err += c })
+  assert.equal(await new Promise((r) => child.on('exit', r)), 1)
+  assert.match(err, /refusing to bind/)
+  // Loopback with the same password is only a warning, so the refusal has to be
+  // about the bind rather than about the password on its own.
+  assert.match(err, /dev-default password/)
+})
+
+// The interesting case is a real request from a real LAN address, because that
+// is the one the operator wants and the one the guard has to let through.
+const LAN_IP = Object.values(os.networkInterfaces()).flat()
+  .find((a) => a && a.family === 'IPv4' && !a.internal && /^(10|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\./.test(a.address))?.address
+
+test('inspector: opened to the LAN, it answers on the machine\'s own IP', { skip: LAN_IP ? false : 'no private IPv4 on this machine' }, async (t) => {
+  const fx = await seed()
+  await withInspector(fx, async ({ base, call, login, stdout }) => {
+    // It tells you which address to type, so you do not have to go and look.
+    assert.ok(stdout().includes(`reachable on this network at http://${LAN_IP}:`),
+      `startup should print the LAN url, got: ${stdout()}`)
+    assert.match(stdout(), /on http:\/\/0\.0\.0\.0:/, 'bound to every interface')
+
+    // Opening the bind must not change the gate: loopback still needs a login.
+    assert.equal((await call('/api/snapshot')).status, 401)
+    await login(PW)
+    assert.equal((await call('/api/snapshot')).status, 200)
+
+    // The LAN leg itself. A host firewall can refuse inbound connections to the
+    // test runner (macOS does), which says nothing about the inspector, so a
+    // socket-level failure is reported rather than asserted on. On a Pi this is
+    // the path the operator actually uses, and it runs for real.
+    const lan = `http://${LAN_IP}:${new URL(base).port}`
+    let reached
+    try {
+      reached = await fetch(lan + '/api/snapshot')
+    } catch {
+      t.diagnostic(`inbound to ${lan} blocked by this host; LAN request not exercised`)
+      return
+    }
+    assert.equal(reached.status, 401, 'a LAN caller is allowed in but still has to log in')
+    assert.match(await fetch(lan + '/').then((r) => r.text()), /name="password"/)
+  }, { INSPECTOR_HOST: '0.0.0.0' })
 })

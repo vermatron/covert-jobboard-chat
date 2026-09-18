@@ -20,7 +20,10 @@
 - [x] 2.9 Totals: people, sessions, archived sessions, messages, images, unreferenced images, bytes
 
 ## 3. The service (server/inspector/index.js)
-- [x] 3.1 Own `http.createServer`, bound to `127.0.0.1` as a **constant with no env override**; port from `INSPECTOR_PORT`, default 8081
+- [x] 3.1 Own `http.createServer`; port from `INSPECTOR_PORT`, default 8081; bind `127.0.0.1` unless `INSPECTOR_HOST` is set, so the default is the safe one and opening it is a per-start act
+- [x] 3.1a Refuse every caller whose socket address is not private (RFC1918, v4 link-local, v6 unique-local/link-local) with a 403 before routing, read from the socket and never from `X-Forwarded-For`, so a forwarded port or a misaimed tunnel still cannot serve the archive off the LAN. CGNAT (`100.64/10`) is not private here: that reaches Tailscale, which is a different decision
+- [x] 3.1b Exit 1 when `INSPECTOR_HOST` is set and the password is the dev default - an open bind behind a password published in this repo is worse than not starting
+- [x] 3.1c Print every private URL the process can be reached on when the bind is open, plus the fact that it is unencrypted, so nobody has to go and look up the Pi's IP
 - [x] 3.2 Exit 1 with the attempted path on `MissingDataDir`, without creating anything
 - [x] 3.3 Login: `POST /login` against `adminPassword()`, compared with `timingSafeEqual` over sha256 digests (equal-length, so it cannot be timed for length), rate-limited with the existing `RateLimiter`
 - [x] 3.4 Sessions: in-memory `Map` with a sliding 30-minute expiry, HttpOnly + SameSite=Strict cookie; `/logout` revokes. Nothing about who read what is written to disk
@@ -59,3 +62,5 @@
 - [x] 6.11 A message appended by a separate writable store mid-session shows up without restarting the inspector
 - [x] 6.12 Pointed at a directory with no `sessions.json`: exits 1, says `sessions.json`, and creates nothing
 - [x] 6.13 Object-level: every write method on all three read-only stores rejects with `ReadOnlyViolation`, and every read still works
+- [x] 6.14 The address rules (`server/inspector/net.js`) classify the shapes Node really hands back: v4-mapped v6 (`::ffff:192.168.1.40`), scoped v6 (`fe80::1%eth0`), the RFC1918 edges (`172.15` / `172.16` / `172.31` / `172.32`), and CGNAT as not-private
+- [x] 6.15 The default bind announces `127.0.0.1` and no LAN address; an open bind with the dev-default password exits 1; an open bind announces the machine's own LAN URL and still demands a login on it. The LAN request itself is skipped with a diagnostic where the host firewall refuses inbound connections to the test runner (macOS does), and runs for real where it does not

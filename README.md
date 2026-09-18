@@ -112,19 +112,20 @@ because this app archives rather than deletes, so all of that is retained and
 almost none of it was readable - `npm run chats show <sessionId>` needs a UUID
 you have to find first and prints text with no pictures.
 
-It is **not part of the app**. Separate process, separate port, started by hand,
-loopback only. The cover site does not link to it and the chat server does not
-know it exists. Start it when you want to look at the archive, stop it when
-you're done.
+It is **not part of the app**. Separate process, separate port, started by hand.
+It binds loopback by default and can be opened to your LAN, never to the
+internet. The cover site does not link to it and the chat server does not know it
+exists. Start it when you want to look at the archive, stop it when you're done.
 
 ```bash
 cd server
 ADMIN_PASSWORD='your-secret' npm run inspect     # http://127.0.0.1:8081
 ```
 
-Config: `INSPECTOR_PORT` (default 8081), `DATA_DIR` (must point at the live data
-directory - it will **not** create one, and exits if `sessions.json` isn't
-there). Login is the same `ADMIN_PASSWORD` as the admin inbox.
+Config: `INSPECTOR_PORT` (default 8081), `INSPECTOR_HOST` (default `127.0.0.1`,
+see below), `DATA_DIR` (must point at the live data directory - it will **not**
+create one, and exits if `sessions.json` isn't there). Login is the same
+`ADMIN_PASSWORD` as the admin inbox.
 
 Running it from a different checkout than the live server? Point it at the real
 directory:
@@ -162,9 +163,51 @@ It picks up writes from the running server without a restart, unlike
 `npm run chats restore`.
 
 It has **no** restore, un-archive, or delete - that stays in `npm run chats` -
-no remote access, and no link from the cover site. One password here opens every
-conversation ever held, including ones both sides think are gone, which is why
-it is loopback-bound with no override and off unless you start it.
+and no link from the cover site. One password here opens every conversation ever
+held, including ones both sides think are gone, which is why it reaches no
+further than your own network and stays off unless you start it.
+
+### Seeing it from your phone or laptop: `<pi-ip>:8081`
+
+Set `INSPECTOR_HOST` and it works like any dev server on your wifi: type the
+Pi's IP and the port into any browser in the house.
+
+```bash
+INSPECTOR_HOST=0.0.0.0 ADMIN_PASSWORD='your-secret' npm run inspect
+```
+
+It prints the addresses it can be reached on, so you don't have to look them up:
+
+```
+inspector (read-only) on http://0.0.0.0:8081
+  reachable on this network at http://192.168.1.39:8081
+  open to the local network: anyone on this wifi can reach the
+  login page, and traffic is plain HTTP. Do not forward this port.
+```
+
+Binding your exact LAN address (`INSPECTOR_HOST=192.168.1.39`) is tighter than
+`0.0.0.0`, because it listens on that one interface instead of every present and
+future one. The cost is that `127.0.0.1` on the Pi itself stops working, and the
+address changes if DHCP moves it.
+
+Opening the bind removes the control that was keeping this off the network, so
+three others take over:
+
+- **A private caller is required.** Every request's source address must be
+  RFC1918, link-local, or v6 unique-local; anything else gets 403 and a logged
+  line. The check reads the socket, never `X-Forwarded-For`, so it cannot be
+  faked with a header. A forwarded port or a misaimed tunnel therefore still
+  cannot hand the archive to someone off your LAN.
+- **The dev-default password is refused.** `INSPECTOR_HOST` with `ADMIN_PASSWORD`
+  unset exits 1 instead of putting every conversation on the wifi behind a
+  password that is published in this repo.
+- **Loopback is still the default.** You have to ask for the open bind on the
+  command line that starts it, every time.
+
+What this does not give you is confidentiality on the wire. It is plain HTTP, so
+anyone who can read your wifi traffic can read the archive as you browse it. That
+is the same posture as the chat itself on the LAN. If that matters, use the SSH
+forward below instead.
 
 ### Running it on the Pi
 
@@ -173,21 +216,20 @@ nothing pushes, so `ws` is never imported, and it serves its own HTML, so there
 is no `dist/` to produce. A bare checkout of `server/` runs it.
 
 Leave the running server's checkout alone and use a second worktree pointed at
-the live data directory. Set the SSH port forward up front, because the browser
-you'll use is on your laptop and the service only listens on the Pi's loopback:
+the live data directory:
 
 ```bash
-ssh -L 8081:127.0.0.1:8081 pi@raspberrypi.local     # keep this session open
+ssh pi@raspberrypi.local
 cd ~/covert-jobboard-chat && git fetch origin
 git worktree add ../inspector internal-inspector    # one-time
 cd ../inspector/server
-DATA_DIR=~/covert-jobboard-chat/server/data ADMIN_PASSWORD='your-secret' npm run inspect
+DATA_DIR=~/covert-jobboard-chat/server/data \
+  INSPECTOR_HOST=0.0.0.0 ADMIN_PASSWORD='your-secret' npm run inspect
 ```
 
-Then open `http://127.0.0.1:8081` in your own browser. Ctrl-C and close the
-session when you're done. Once this branch is on `main` the worktree is
-unnecessary: `git pull` in the server checkout and `npm run inspect` picks up the
-default `DATA_DIR`.
+Then open `http://<pi-ip>:8081` from any device on the wifi. Ctrl-C when you're
+done. Once this branch is on `main` the worktree is unnecessary: `git pull` in the
+server checkout and `npm run inspect` picks up the default `DATA_DIR`.
 
 Two things to get right. Run it as the **same user that owns `server/data`**, or
 it cannot read the transcripts. And use the **same `ADMIN_PASSWORD` the server
@@ -198,11 +240,21 @@ like a wrong password.
 Do not put it in pm2 or a systemd unit. Being off unless deliberately started is
 part of what makes it safe to have.
 
-**Never expose port 8081.** Not through the Cloudflare Tunnel that fronts the
-chat, not by port-forwarding. The chat is exposed on purpose and its contents are
-one conversation; this port is every conversation the Pi has ever stored. The SSH
-forward above carries the traffic inside the SSH session, so nothing crosses the
-LAN in cleartext and the Pi opens no second port.
+Prefer not to put it on the wifi at all? Drop `INSPECTOR_HOST` and forward the
+port over SSH instead, which also encrypts it:
+
+```bash
+ssh -L 8081:127.0.0.1:8081 pi@raspberrypi.local     # keep this session open
+```
+
+Then the URL is `http://127.0.0.1:8081` on your own machine. This is the only
+option that works from outside the house, and it needs no open port either way.
+
+**Never forward port 8081 on the router**, and never put it behind the Cloudflare
+Tunnel that fronts the chat. The chat is exposed on purpose and holds one
+conversation; this port reaches every conversation the Pi has ever stored. The
+private-caller check would refuse an internet client anyway, but do not make it
+the only thing standing there.
 
 ## Attachments (images & gifs)
 

@@ -14,19 +14,21 @@
 //               chokepoints replaced by a throw (see readonly.js). It cannot
 //               archive, un-archive, react, mark-seen, or touch a blob - not by
 //               policy but because those methods raise ReadOnlyViolation.
-//   Isolated.   Own port, loopback only, no shared process state, no new
+//   Isolated.   Own port, own process, no shared process state, no new
 //               dependencies, does not serve the cover site, never creates the
 //               data directory. Running or crashing it cannot affect a chat.
 //   Complete.   Shows what the app hides: archived threads, archived
 //               attachments, retired catalogue gifs, superseded sessions, and
 //               blobs nothing references any more.
 //
-// Loopback-bound AND password-gated, deliberately both. The bind is what keeps
-// it off the network the cover site is exposed on; the password is what keeps
-// anything else with a shell on the same box from reading every conversation
-// over a plain GET.
+// Private-network-bound AND password-gated, deliberately both. It binds loopback
+// by default; `INSPECTOR_HOST` opens it to a LAN, and when it is open the
+// caller's address must still be a private one. The password is what keeps
+// anything else on that network - or with a shell on the box - from reading every
+// conversation over a plain GET.
 
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { promises as fs, createReadStream } from 'node:fs'
@@ -34,16 +36,24 @@ import { fileURLToPath } from 'node:url'
 import { adminPassword, RateLimiter } from '../auth.js'
 import { openReadOnly, MissingDataDir, ReadOnlyViolation } from './readonly.js'
 import { buildSnapshot } from './snapshot.js'
+import { isPrivate, bindIsOpen } from './net.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.INSPECTOR_PORT || 8081)
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data')
 const APP_FILE = path.join(__dirname, 'app.html')
 
-// Not configurable, on purpose. An env var here would be a way to accidentally
-// publish every archived conversation on the same box that already exposes a
-// port to the internet.
-const HOST = '127.0.0.1'
+// Loopback unless you ask for otherwise, and asking is a deliberate act: the
+// default is the safe one, and the variable has to be set on the command line
+// that starts the process. Opening it is for reading the archive from a phone or
+// a laptop on the same wifi, which an SSH forward cannot do.
+//
+// Once the bind is open it is no longer the control keeping this off the
+// internet, so two others take over: the caller's address must be private
+// (checked per request, below), and the dev-default password is refused
+// outright. See net.js.
+const HOST = process.env.INSPECTOR_HOST || '127.0.0.1'
+const OPEN_BIND = bindIsOpen(HOST)
 
 const COOKIE = 'sk_inspect'
 const SESSION_MS = 30 * 60 * 1000 // sliding; a forgotten open tab expires
@@ -67,6 +77,16 @@ const sessions = new Map() // token -> expiresAt
 const limiter = new RateLimiter({ max: 5, windowMs: 60_000 })
 
 const PASSWORD = adminPassword()
+const DEV_PASSWORD = PASSWORD === 'change-me-admin'
+
+// Opening the bind while the login is the published dev default would put every
+// conversation ever held on the wifi behind a password anyone can read in this
+// repo. Refuse, rather than warn and do it anyway.
+if (OPEN_BIND && DEV_PASSWORD) {
+  console.error(`inspector: refusing to bind ${HOST} with the dev-default password.`)
+  console.error('           Set ADMIN_PASSWORD to the one the chat server uses.')
+  process.exit(1)
+}
 
 function issueSession() {
   const token = crypto.randomBytes(24).toString('hex')
@@ -189,6 +209,16 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname
 
   try {
+    // Whatever the bind says, the caller has to be on a private network. This is
+    // the control that survives a mistake made somewhere else: a forwarded port
+    // on the router, or a tunnel pointed at the wrong number, still cannot hand
+    // the archive to someone off the LAN.
+    if (!isPrivate(req.socket.remoteAddress)) {
+      console.error(`inspector: refused a non-private client ${req.socket.remoteAddress} for ${p}`)
+      res.writeHead(403, { 'content-type': 'text/plain', 'cache-control': 'no-store' })
+      return res.end('Forbidden: private networks only\n')
+    }
+
     if (p === '/login' && req.method === 'POST') {
       if (!limiter.allow(clientKey(req))) return html(res, 429, LOGIN_PAGE('Too many attempts. Wait a minute.'))
       const form = await readForm(req)
@@ -204,9 +234,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Everything past here needs a session. Honest 401s rather than the cover
-    // site's 404-as-camouflage: this port is loopback-only and nobody but the
-    // operator can reach it, so pretending it isn't here buys nothing and only
-    // makes a mistyped password harder to diagnose.
+    // site's 404-as-camouflage: only someone already on this private network can
+    // reach the port, so pretending it isn't here buys nothing and only makes a
+    // mistyped password harder to diagnose.
     if (!validSession(cookieToken(req))) {
       if (p.startsWith('/api/')) return json(res, 401, { error: 'unauthenticated' })
       return html(res, 200, LOGIN_PAGE(null))
@@ -265,10 +295,28 @@ const server = http.createServer(async (req, res) => {
   }
 })
 
+// Every private IPv4 this box answers on, so an open bind can print the address
+// to type on a phone instead of making you go and look it up.
+function lanUrls() {
+  const out = []
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const a of addrs || []) {
+      if (a.family !== 'IPv4' || a.internal) continue
+      if (isPrivate(a.address)) out.push(`http://${a.address}:${PORT}`)
+    }
+  }
+  return out
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`inspector (read-only) on http://${HOST}:${PORT}`)
+  if (OPEN_BIND) {
+    for (const u of lanUrls()) console.log(`  reachable on this network at ${u}`)
+    console.log('  open to the local network: anyone on this wifi can reach the')
+    console.log('  login page, and traffic is plain HTTP. Do not forward this port.')
+  }
   console.log(`reading ${DATA_DIR}`)
-  if (PASSWORD === 'change-me-admin') {
+  if (DEV_PASSWORD) {
     console.log('WARNING: ADMIN_PASSWORD is unset, so the login is the dev default')
     console.log('         "change-me-admin". Set ADMIN_PASSWORD before using this.')
   }
