@@ -9,6 +9,7 @@ Pi with the port exposed to friends. Implements OpenSpec change
 ```
 secret-keeper-ui/   React/Vite job board + hidden chat state machine
 server/             Node service: static serve + WebSocket hub + auth + file store
+server/inspector/   Internal read-only archive viewer (separate service, started by hand)
 secret-keeper-api/  RETIRED (old Kotlin API, kept for reference)
 ```
 
@@ -102,6 +103,68 @@ npm run chats restore <sessionId> # un-archive: chat returns to the inbox
 
 After `restore`, restart the server so the running process reloads metadata
 from disk.
+
+## Inspector (internal, read-only)
+
+A second service that shows you **everything on disk** in a browser: every chat
+including archived ones, every image, and the whole gif catalogue. It exists
+because this app archives rather than deletes, so all of that is retained and
+almost none of it was readable - `npm run chats show <sessionId>` needs a UUID
+you have to find first and prints text with no pictures.
+
+It is **not part of the app**. Separate process, separate port, started by hand,
+loopback only. The cover site does not link to it and the chat server does not
+know it exists. Start it when you want to look at the archive, stop it when
+you're done.
+
+```bash
+cd server
+ADMIN_PASSWORD='your-secret' npm run inspect     # http://127.0.0.1:8081
+```
+
+Config: `INSPECTOR_PORT` (default 8081), `DATA_DIR` (must point at the live data
+directory - it will **not** create one, and exits if `sessions.json` isn't
+there). Login is the same `ADMIN_PASSWORD` as the admin inbox.
+
+Running it from a different checkout than the live server? Point it at the real
+directory:
+
+```bash
+DATA_DIR=/path/to/live/server/data ADMIN_PASSWORD='your-secret' npm run inspect
+```
+
+**It cannot write.** Not by policy - `server/inspector/readonly.js` subclasses
+`FileStore`, `BlobStore`, and `GifCatalogue` and replaces each one's write
+chokepoint with a throw, so `archive()`, `append()`, a reaction, a seen marker,
+or a blob write all raise instead of touching your data. Reading a thread here
+does not mark it seen and does not disturb the cover-site signals. The test that
+guarantees this hashes every file in the data directory before and after using
+every endpoint and asserts it is byte-identical.
+
+What it shows that the app hides:
+
+- **Chats grouped by person, not by session**: a nickname keeps one live thread,
+  so someone you've talked to ten times is ten sessions with nine archived. Here
+  they're one row, and their messages from every session are merged into one
+  timeline ordered by timestamp, with a marker at each thread boundary.
+- **Archived threads and archived attachments**, shown and labelled rather than
+  hidden. A deleted image still renders, greyed, marked "removed".
+- **Every blob, with provenance**: who sent it, when, in which thread, whether
+  that send was deleted, and whether it's in the gif catalogue. Because blobs are
+  content-addressed, one file can back many sends across many threads - this is
+  the only place that's visible.
+- **Unreferenced bytes**: blobs nothing points at any more. Nothing here ever
+  unlinks, so they accumulate; this is what a future `prune-archived` would need
+  to read before deleting anything.
+- **Retired catalogue gifs**, which the picker will never offer you again.
+
+It picks up writes from the running server without a restart, unlike
+`npm run chats restore`.
+
+It has **no** restore, un-archive, or delete - that stays in `npm run chats` -
+no remote access, and no link from the cover site. One password here opens every
+conversation ever held, including ones both sides think are gone, which is why
+it is loopback-bound with no override and off unless you start it.
 
 ## Attachments (images & gifs)
 
@@ -270,7 +333,8 @@ alive, or a signal raised, by tapping an emoji.
 ```bash
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
                         # 60-min window, blob guard + dedup, attachment/reaction
-                        # tombstone fold, gif catalogue fold, curated scoping
+                        # tombstone fold, gif catalogue fold, curated scoping,
+                        # inspector grouping + read-only guarantee
 ```
 
 The curated scoping tests drive the real server over real WebSockets, because
@@ -278,6 +342,12 @@ which sets a caller may see depends on their token, not on any one module. The
 full-screen viewer has no server surface and this repo has no UI harness, so it's
 verified by hand - the walkthrough is a skipped test in `server/test.js`, next to
 everything else that gets checked.
+
+The inspector tests (`server/inspector/inspector.test.js`) spawn the real
+inspector process against a seeded data directory and drive it over HTTP. The
+load-bearing one hashes every file before and after using every endpoint and
+asserts the directory is byte-identical, so "read-only" is checked by observation
+rather than by reading the code.
 
 ## Deploy on the Pi (and the one real security control)
 
