@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { FileStore, SIXTY_MIN, REACTIONS, REPLY_EXCERPT_MAX } from './store.js'
 import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
+import { LampStore, lampFromWire, BLUE, PINK } from './lamps.js'
 import { computeCode, RateLimiter } from './auth.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -1220,4 +1221,193 @@ test('rate limiter refuses after max attempts in window', () => {
   assert.equal(rl.allow('ip', 2), true)
   assert.equal(rl.allow('ip', 3), false)      // 4th within window blocked
   assert.equal(rl.allow('ip', 1500), true)    // window elapsed, allowed again
+})
+
+// --- Signal lamps -----------------------------------------------------------
+// The lamps are the only unauthenticated write in the service, so the checks
+// below are mostly about boundaries: that an anonymous tap works, that anything
+// other than the two known keys looks like no feature at all, and that none of
+// it can reach the chat.
+
+async function tmpLamps() {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lamps-'))
+  return new LampStore(dir).init()
+}
+
+// Reads the injected lamp bits the way a browser would - a separate helper from
+// signals() above so the existing deepEqual assertions keep their exact shape.
+async function lampMeta(base) {
+  const html = await fetch(base + '/').then((r) => r.text())
+  return {
+    blue: /name="x-c" content="true"/.test(html),
+    pink: /name="x-d" content="true"/.test(html),
+  }
+}
+
+const prefsGet = (base) => fetch(base + '/api/prefs').then((r) => r.json())
+
+const prefsPost = (base, k, v) => fetch(base + '/api/prefs', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ k, v }),
+})
+
+test('lamps start off, record each flip, and survive a restart', async () => {
+  const l = await tmpLamps()
+  assert.deepEqual(l.list(), { blue: false, pink: false })
+
+  assert.deepEqual(await l.set(BLUE, true, 1000), { blue: true, pink: false })
+  assert.deepEqual(await l.set(PINK, true, 2000), { blue: true, pink: true })
+  assert.deepEqual(await l.set(BLUE, false, 3000), { blue: false, pink: true })
+
+  // Newest first, one row per actual change.
+  assert.deepEqual(await l.history(), [
+    { lamp: BLUE, on: false, ts: 3000 },
+    { lamp: PINK, on: true, ts: 2000 },
+    { lamp: BLUE, on: true, ts: 1000 },
+  ])
+
+  const reloaded = await new LampStore(l.dir).init()
+  assert.deepEqual(reloaded.list(), { blue: false, pink: true })
+})
+
+test('a tap that changes nothing is not written down', async () => {
+  const l = await tmpLamps()
+  await l.set(BLUE, true, 1000)
+  // Someone idly tapping an already-lit dot, twice.
+  assert.deepEqual(await l.set(BLUE, true, 2000), { blue: true, pink: false })
+  assert.deepEqual(await l.set(BLUE, true, 3000), { blue: true, pink: false })
+  const rows = await l.history()
+  assert.equal(rows.length, 1, 'the log is a history of transitions, not of taps')
+  assert.equal(rows[0].ts, 1000)
+})
+
+test('an unknown lamp is refused and writes nothing at all', async () => {
+  const l = await tmpLamps()
+  assert.equal(await l.set('green', true, 1000), null)
+  assert.deepEqual(l.list(), { blue: false, pink: false })
+  assert.deepEqual(await l.history(), [])
+  assert.equal(lampFromWire('c'), BLUE)
+  assert.equal(lampFromWire('d'), PINK)
+  assert.equal(lampFromWire('a'), null, 'the unread-signal letters are not lamp keys')
+  assert.equal(lampFromWire('__proto__'), null, 'prototype keys are not lamps either')
+})
+
+test('losing lamps.json costs nothing: state rebuilds from the log', async () => {
+  const l = await tmpLamps()
+  await l.set(BLUE, true, 1000)
+  await l.set(PINK, true, 2000)
+  await l.set(PINK, false, 3000)
+  await fs.rm(l.statePath)                       // the cache, not the record
+  const reloaded = await new LampStore(l.dir).init()
+  assert.deepEqual(reloaded.list(), { blue: true, pink: false })
+})
+
+test('one corrupt lamp log row costs that row and nothing else', async () => {
+  const l = await tmpLamps()
+  await l.set(BLUE, true, 1000)
+  await fs.appendFile(l.logPath, '{not json\n')
+  await fs.appendFile(l.logPath, JSON.stringify({ lamp: PINK, on: true, ts: 2000 }) + '\n')
+  await fs.rm(l.statePath)
+  const reloaded = await new LampStore(l.dir).init()
+  assert.deepEqual(reloaded.list(), { blue: true, pink: true })
+  assert.equal((await reloaded.history()).length, 2)
+})
+
+test('anyone can flip a lamp with no token, and everyone sees the same two bits', async () => {
+  await withServer(async (base) => {
+    assert.deepEqual(await prefsGet(base), { c: false, d: false })
+    assert.deepEqual(await lampMeta(base), { blue: false, pink: false })
+
+    // No Authorization header anywhere in this test: that is the feature.
+    const r = await prefsPost(base, 'c', true)
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), { c: true, d: false },
+      'the response is the authoritative state, not an ack')
+
+    assert.deepEqual(await prefsGet(base), { c: true, d: false })
+    // A visitor who has never made a request still gets the state in the page.
+    assert.deepEqual(await lampMeta(base), { blue: true, pink: false })
+
+    await prefsPost(base, 'd', true)
+    assert.deepEqual(await lampMeta(base), { blue: true, pink: true })
+
+    // The same person can turn off a lamp the other person lit - no ownership.
+    await prefsPost(base, 'd', false)
+    assert.deepEqual(await prefsGet(base), { c: true, d: false })
+  })
+})
+
+test('the lamp endpoint 404s anything that is not one of the two bits', async () => {
+  await withServer(async (base) => {
+    await prefsPost(base, 'c', true)
+
+    for (const [k, v] of [
+      ['a', true],          // an unread-signal letter, not a lamp
+      ['e', true],          // probing for a third lamp
+      ['c', 'true'],        // a string, not a boolean
+      ['c', 1],
+      ['c', null],
+      [undefined, true],
+      ['__proto__', true],
+    ]) {
+      const r = await prefsPost(base, k, v)
+      assert.equal(r.status, 404, `k=${String(k)} v=${String(v)} must look like no feature`)
+    }
+
+    // Nothing above was written.
+    assert.deepEqual(await prefsGet(base), { c: true, d: false })
+
+    // A wrong method on the right path is not special-cased: it falls through
+    // to the same SPA fallback any unknown path gets, byte for byte. Asserting
+    // the pair rather than a status code is the point - the thing being checked
+    // is that /api/prefs cannot be distinguished from a path that does not
+    // exist, and the fallback happens to answer 200 with index.html.
+    const [onPrefs, onNothing] = await Promise.all([
+      fetch(base + '/api/prefs', { method: 'DELETE' }),
+      fetch(base + '/api/nothing-here', { method: 'DELETE' }),
+    ])
+    assert.equal(onPrefs.status, onNothing.status)
+    assert.equal(await onPrefs.text(), await onNothing.text())
+  })
+})
+
+test('lamps and the chat share nothing: flipping one lights no unread signal', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, g.token)
+    await settle()
+    gws.close()
+    await settle()
+
+    await prefsPost(base, 'c', true)
+    await prefsPost(base, 'd', true)
+
+    // The lamps moved; the derived unread bits did not.
+    assert.deepEqual(await lampMeta(base), { blue: true, pink: true })
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'a lamp is not a message and must not read as one')
+
+    // And the lamp state is not reachable as a session.
+    const a = await adminAuth(base)
+    const aws = await wsOpen(base, a.token)
+    const inbox = await new Promise((res) => {
+      aws.on('message', (raw) => { const m = JSON.parse(raw); if (m.type === 'inbox') res(m.sessions) })
+    })
+    assert.equal(inbox.length, 1, 'only the real guest thread')
+    assert.equal(inbox[0].nickname, SIGNAL_NICK)
+    aws.close()
+  })
+})
+
+test('lamp taps are rate limited without blocking honest use', async () => {
+  await withServer(async (base) => {
+    // 30/minute: a run of real taps goes through, a script hits the wall.
+    for (let i = 0; i < 30; i++) {
+      const r = await prefsPost(base, i % 2 ? 'c' : 'd', i % 4 < 2)
+      assert.equal(r.status, 200, `tap ${i} is ordinary use and must be allowed`)
+    }
+    const blocked = await prefsPost(base, 'c', true)
+    assert.equal(blocked.status, 404, 'past the budget it looks like no feature')
+  })
 })
