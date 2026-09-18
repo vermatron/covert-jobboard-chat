@@ -26,7 +26,7 @@ ADMIN_PASSWORD='your-secret' npm start
 ```
 
 Config via env: `PORT` (default 8080), `DATA_DIR` (default `server/data`),
-`ADMIN_PASSWORD` (the fixed admin login — set this; dev default warns if unset).
+`ADMIN_PASSWORD` (the fixed admin login - set this; dev default warns if unset).
 
 ### Codes
 
@@ -44,14 +44,14 @@ npm run codes
 
 ## Using it
 
-1. Open the site — it's just a job board.
+1. Open the site - it's just a job board.
 2. Click the **`·`** dot in the footer copyright line **3 times** (within ~1.2s).
 3. A passcode box appears (URL never changes).
    - **Guest**: enter a name + today's guest code → your private 1:1 chat.
    - **Admin**: click the faint `·` at the bottom of the box, enter the admin code
      → inbox of every guest thread.
 4. The chat closes back to the job board on: tab close, minimize, switching tab,
-   losing window focus, or 2 minutes idle — and needs the code again to reopen.
+   losing window focus, or 2 minutes idle - and needs the code again to reopen.
 
 ## How the pieces connect
 
@@ -79,7 +79,7 @@ npm run codes
 ## Admin-initiated chat
 
 In the admin inbox, **+ New** starts a thread with a person who hasn't shown up
-yet — you enter a nickname and can leave messages. When that person later
+yet - you enter a nickname and can leave messages. When that person later
 authenticates with the **same nickname** (+ the day's guest code), they resume
 that exact thread and see everything you left. If a live thread for that
 nickname already exists, + New just opens it instead of creating a duplicate.
@@ -88,7 +88,7 @@ nickname already exists, + New just opens it instead of creating a duplicate.
 
 The admin **Archive chat** button removes a thread from both sides (it vanishes
 from your inbox and, if the guest is connected, they're dropped back to the job
-board). Archiving **retains the data on disk** — it is not deleted.
+board). Archiving **retains the data on disk** - it is not deleted.
 
 Restore is intentionally command-line only (no UI), run on the Pi against the
 same `DATA_DIR`:
@@ -103,9 +103,57 @@ npm run chats restore <sessionId> # un-archive: chat returns to the inbox
 After `restore`, restart the server so the running process reloads metadata
 from disk.
 
+## Composing, replying, copying
+
+The composer is one component (`Composer.jsx`) used by both chats. Every control
+in it except the text field is a **fixed 44px icon button** - photo, GIF, send -
+and the field is the only thing that flexes. That is not styling: both chats used
+to hand-maintain the same row ending in a text "Send" button, and on a phone in
+portrait that button was pushed off the right edge, leaving the app's primary
+action unreachable. Fixed squares plus one flexible field fits 320px with about
+150px left for typing, and a long draft can no longer move anything.
+
+**Reply to a message.** Tap the ↩ under a bubble, and the message you are
+answering appears above the composer. Send, and your message carries a quote of
+it: sender label, one line of the original text (or 📷 for a photo), and a
+colored bar. Tap the quote and the thread scrolls to the original and flashes it
+for a moment.
+
+The quote is **built by the server from its own stored record**, not sent by the
+client. Only the target's id travels on the wire, so a modified client cannot put
+words in someone else's mouth, and the lookup is scoped to one thread - quoting
+across threads is impossible by construction rather than by a check. The excerpt
+is flattened to a single line and capped at 140 characters when it's written, so
+the quote can never be longer than the reply. Cancelling a pending reply keeps
+your draft text; only the quote goes.
+
+Replies are ordinary messages in every other respect: they advance the 60-minute
+session clock, they raise the green icons, and they reload after a restart. A
+quote of a message that can't be resolved (an id from another thread, a corrupt
+record) is **dropped, and the message still sends** - losing the decoration beats
+losing what someone typed.
+
+**Copy a message.** Every message with text has a copy control beside its
+timestamp. When the text contains a URL it copies just the URL and shows 🔗;
+otherwise it copies the whole message and shows ⧉. A tick confirms it worked.
+
+Copy has to work on plain HTTP, which is how this runs on the Pi, and a non-HTTPS
+origin isn't a secure context, so `navigator.clipboard` doesn't exist there at
+all. `clipboard.js` therefore tries the async API when it's available and falls
+back to an off-screen textarea with `document.execCommand('copy')`, restoring
+focus afterwards. On the Pi the fallback is the only path, and it fires no `blur`
+or `visibilitychange`, so copying never trips the away timer.
+
+**Colors.** The chat overlay uses its own `chat.*` palette (dark panels, a blue
+accent) defined next to the cover site's `alibaba.*` one in
+`tailwind.config.js`. The two never mix: the job board keeps its orange, and the
+accent is blue rather than green because green already means "there's something
+waiting" on the cover site. Repainting the chat is therefore contained - every
+`chat-` class lives under `src/covert/`.
+
 ## Attachments (images & gifs)
 
-Both guest and admin can attach images with the **📎** button in the composer.
+Both guest and admin can attach images with the **photo** button in the composer.
 A gif is just an image file, so uploading a `.gif` you have always works - and
 gifs sent that way join the local **gif catalogue** below, so nobody has to
 upload the same reaction twice. There is still no Giphy/Tenor search, on purpose:
@@ -140,9 +188,9 @@ npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see i
 
 The chat keeps its own gif catalogue: files on the Pi, no external API, no key,
 no egress. Any gif sent through the chat joins it, so the collection is
-crowd-sourced by whoever is using the thing. Tap **GIF** next to 📎 to browse and
-send one - picking from the catalogue sends a reference, so it costs no upload
-and no second copy on disk.
+crowd-sourced by whoever is using the thing. Tap **GIF** next to the photo button
+to browse and send one - picking from the catalogue sends a reference, so it costs
+no upload and no second copy on disk.
 
 Two sets, and they differ by **provenance, not secrecy**:
 
@@ -222,17 +270,21 @@ Keyword search is designed for but not built: every entry carries a `tags` array
 the fold already understands a `gif-retag` record, and the picker holds the search
 box's slot open. See "Not yet".
 
-## Full-screen media (curated threads only)
+## Full-screen media
 
-While curated is on for a thread, tapping a photo or gif in **that** thread opens
-it full screen. With curated off, images aren't tappable at all - the markup is
-exactly what it was before this existed, no cursor change and no aria label.
+Tapping any photo or gif in any thread opens it full screen. This used to be
+gated on the thread's curated flag, which meant "can I tap this photo?" depended
+on a switch the guest can't see, so the same photo was tappable or not for
+reasons that looked like a bug. The viewer was always general-purpose; only the
+gate was specific, so the gate is gone. Curated still does its real job, which is
+which gif shelves the picker offers. The "removed" placeholder for an archived
+attachment is never tappable - there is nothing behind it to show.
 
 It's an **in-page overlay**, deliberately not the platform full-screen API and
 not a new tab:
 
 - The **URL never changes** - no new path, no `#hash`, no `window.open`. Not
-  navigating is the entire point (see "Not yet" on links below).
+  navigating is the entire point (see "Links in chat" under "Not yet" below).
 - It fires **no request**: the overlay reuses the same `/api/blob/...` source the
   thumbnail already loaded.
 - No download link, and long-press save is suppressed (deterrent only, as above).
@@ -270,20 +322,29 @@ alive, or a signal raised, by tapping an emoji.
 ```bash
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
                         # 60-min window, blob guard + dedup, attachment/reaction
-                        # tombstone fold, gif catalogue fold, curated scoping
+                        # tombstone fold, gif catalogue fold, curated scoping,
+                        # reply quote snapshots
 ```
 
-The curated scoping tests drive the real server over real WebSockets, because
-which sets a caller may see depends on their token, not on any one module. The
-full-screen viewer has no server surface and this repo has no UI harness, so it's
-verified by hand - the walkthrough is a skipped test in `server/test.js`, next to
-everything else that gets checked.
+The curated scoping and reply tests drive the real server over real WebSockets,
+because what a caller may see or quote depends on their token, not on any one
+module. The quote tests are there to pin the two things a unit test of `store.js`
+alone would miss: that the snapshot comes from the stored record rather than the
+sender's payload, and that a guest cannot quote a message in another thread.
+
+What the server can't check is layout, so the UI side is verified in a browser at
+320px and 390px portrait: the composer fits with nothing clipped, a reply
+round-trips with its quote, tapping a quote jumps and flashes, a photo opens full
+screen with curated off, and copy works on a non-secure origin (the
+`execCommand` path, which is the one the Pi actually uses). This repo has no UI
+harness to keep, so the walkthrough lives as a skipped test in `server/test.js`,
+next to everything else that gets checked.
 
 ## Deploy on the Pi (and the one real security control)
 
-The app runs plain HTTP — passcode and messages are **cleartext on the wire**.
+The app runs plain HTTP - passcode and messages are **cleartext on the wire**.
 That's fine for LAN, but exposing the port to the internet means anyone on the
-path can read everything. **Put it behind a Cloudflare Tunnel** — free HTTPS,
+path can read everything. **Put it behind a Cloudflare Tunnel** - free HTTPS,
 hides your home IP, no port-forwarding, and **no code changes**:
 
 ```bash
@@ -393,7 +454,7 @@ Everything except the tunnel is **deniability, not security**: 3-click trigger,
 no URL change, date-formula passcode, wrong-code-looks-like-404, chat endpoints
 404 without a token. A determined attacker who guesses the date formula could
 still get in over an exposed port; rate limiting (5/min) slows brute-force. The
-passcode is a swappable `computeCode(date)` — upgrade to HMAC-with-shared-secret
+passcode is a swappable `computeCode(date)` - upgrade to HMAC-with-shared-secret
 in `auth.js` when you want real resistance, no other changes needed.
 
 The **one exception to "everything 404s without a token"** is `/api/prefs`, the
@@ -404,10 +465,14 @@ just loaded, and what it lets them do is turn a dot on. Everything else still
 
 ## Not yet (by design)
 
-**Clickable links in chat.** Left out on purpose: tapping a link navigates away
-from the page, which trips the 2-minute away timer, closes the overlay, and
-discards the token. A feature whose main effect is to end your session isn't
-worth it. URLs still send and receive fine as plain text - copy and paste.
+**Links in chat, as links.** URLs are styled like links and are **not**
+clickable, on purpose: tapping one navigates away from the page, which trips the
+2-minute away timer, closes the overlay, and discards the token. A feature whose
+main effect is to end your session isn't worth it. The 🔗 control beside the
+timestamp copies the URL instead, which is the supported way to open one - paste
+it wherever you like. There is no `<a>` anywhere inside the chat, and
+`MessageBubble.jsx` says so in a comment, because wrapping that styled span in an
+anchor is exactly the "fix" someone will reach for.
 
 The full-screen viewer is the counter-example that proves the rule. Media *can*
 be opened full screen precisely because doing so never navigates: it's a React

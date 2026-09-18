@@ -10,7 +10,7 @@ import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { FileStore, SIXTY_MIN, REACTIONS } from './store.js'
+import { FileStore, SIXTY_MIN, REACTIONS, REPLY_EXCERPT_MAX } from './store.js'
 import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, BLUE, PINK } from './lamps.js'
@@ -1021,21 +1021,194 @@ test('toggling curated with the guest away lights no cover-site signal', async (
   })
 })
 
+// --- replies: the quote snapshot -------------------------------------------
+// The snapshot is built server-side and denormalised onto the reply's record.
+// These guard the two properties that follow from that: it cannot be dictated by
+// the sender, and an id that resolves to nothing costs the QUOTE, never the
+// message.
+
+const replyOf = (msgs, text) => msgs.find((m) => m.text === text)
+
+test('a reply stores a server-built quote snapshot, flattened and bounded', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+  const long = 'a'.repeat(REPLY_EXCERPT_MAX + 50)
+  const orig = await store.append(s.sessionId, { from: 'guest', text: `line one\n\n  line  two ${long}` }, 1000)
+
+  const snap = await store.replySnapshot(s.sessionId, orig.id)
+  assert.equal(snap.id, orig.id)
+  assert.equal(snap.from, 'guest')
+  assert.equal(snap.media, false)
+  assert.equal(snap.excerpt.length, REPLY_EXCERPT_MAX)
+  assert.equal(snap.excerpt.startsWith('line one line two '), true, 'whitespace is flattened')
+  assert.equal(/\n/.test(snap.excerpt), false)
+
+  const reply = await store.append(s.sessionId, { from: 'admin', text: 'got it', replyTo: snap }, 2000)
+  assert.deepEqual(reply.replyTo, snap)
+  const back = await store.getSession(s.sessionId)
+  assert.deepEqual(replyOf(back, 'got it').replyTo, snap, 'survives the JSONL round trip')
+})
+
+test('quoting an attachment-only message gives an empty excerpt with media:true', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+  const photo = await store.append(s.sessionId, {
+    from: 'guest', text: '', attachments: [{ id: 'att-1', kind: 'image', blobId: 'b1' }],
+  }, 1000)
+
+  const snap = await store.replySnapshot(s.sessionId, photo.id)
+  assert.equal(snap.excerpt, '')
+  assert.equal(snap.media, true, 'so the UI can say "Photo" instead of rendering an empty quote')
+})
+
+test('an unresolvable replyToId drops the quote and keeps the message', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+
+  assert.equal(await store.replySnapshot(s.sessionId, 'no-such-message'), null)
+  assert.equal(await store.replySnapshot(s.sessionId, undefined), null)
+
+  // What the send path then does with that null: append anyway.
+  const rec = await store.append(s.sessionId, { from: 'guest', text: 'still sent', replyTo: null }, 2000)
+  assert.equal(rec.replyTo, null)
+  assert.equal(rec.text, 'still sent')
+})
+
+test('replySnapshot cannot reach across threads', async () => {
+  const store = await tmpStore()
+  const a = await store.createSession('kim', 'Kim', 1000)
+  const b = await store.createSession('lee', 'Lee', 1000)
+  const mine = await store.append(a.sessionId, { from: 'guest', text: 'private' }, 1000)
+
+  assert.equal(await store.replySnapshot(b.sessionId, mine.id), null,
+    'the lookup is scoped to one session, so another thread cannot be quoted')
+  assert.notEqual(await store.replySnapshot(a.sessionId, mine.id), null)
+})
+
+test('messages written before replies existed still load', async () => {
+  const store = await tmpStore()
+  const s = await store.createSession('kim', 'Kim', 1000)
+  // Hand-write a record with no replyTo key at all, as older versions did.
+  await fs.appendFile(path.join(store.dir, `${s.sessionId}.jsonl`),
+    JSON.stringify({ id: 'old-1', sessionId: s.sessionId, from: 'admin', text: 'from before', attachments: [], ts: 500 }) + '\n')
+
+  const msgs = await store.getSession(s.sessionId)
+  assert.equal(msgs.length, 1)
+  assert.equal(msgs[0].text, 'from before')
+  assert.equal(msgs[0].replyTo, undefined, 'absent, not invented - the UI renders no quote')
+})
+
+test('a reply is an ordinary message for presence, signals, and resumability', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+
+    const guest = await wsWatch(base, g.token)
+    await settle()
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'the question' }))
+    await settle()
+    const question = admin.last('message').message
+    guest.ws.close() // guest walks away, so an admin reply must light the search icon
+    await settle()
+
+    admin.ws.send(JSON.stringify({
+      type: 'send', sessionId: g.sessionId, text: 'the answer', replyToId: question.id,
+    }))
+    await settle()
+
+    const reply = admin.last('message').message
+    assert.equal(reply.replyTo.id, question.id)
+    assert.equal(reply.replyTo.excerpt, 'the question')
+    assert.equal(reply.replyTo.from, 'guest')
+    assert.deepEqual(await signals(base), { search: true, briefcase: false },
+      'a reply raises the same unread signal any other message would')
+    admin.ws.close()
+  })
+})
+
+test('the quote comes from the stored message, never from the sender payload', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'kim')
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    const guest = await wsWatch(base, g.token)
+    await settle()
+
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'what I really said' }))
+    await settle()
+    const orig = guest.last('message').message
+
+    // A modified client tries to dictate the quote: forged text, forged author,
+    // and an id pointing at a real message. Only the id is honoured.
+    guest.ws.send(JSON.stringify({
+      type: 'send',
+      text: 'see above',
+      replyToId: orig.id,
+      replyTo: { id: orig.id, from: 'admin', excerpt: 'words I never wrote', media: true },
+    }))
+    await settle()
+
+    const reply = guest.last('message').message
+    assert.equal(reply.replyTo.excerpt, 'what I really said')
+    assert.equal(reply.replyTo.from, 'guest')
+    assert.equal(reply.replyTo.media, false)
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('a guest cannot quote another thread, and a reply can still carry an attachment', async () => {
+  await withServer(async (base, dataDir) => {
+    const gif = await seedGif(dataDir, { set: GENERAL, bytes: 'GIF89a-reply', name: 'nod.gif' })
+    const kim = await guestAuth(base, 'kim')
+    const lee = await guestAuth(base, 'lee')
+    const kimWs = await wsWatch(base, kim.token)
+    const leeWs = await wsWatch(base, lee.token)
+    await settle()
+
+    leeWs.ws.send(JSON.stringify({ type: 'send', text: "lee's business" }))
+    await settle()
+    const leeMsg = leeWs.last('message').message
+
+    // Kim names lee's message id. The lookup runs against kim's own session, so
+    // it finds nothing: the quote is dropped and the message still arrives.
+    kimWs.ws.send(JSON.stringify({ type: 'send', text: 'nosy', replyToId: leeMsg.id }))
+    await settle()
+    const nosy = kimWs.last('message').message
+    assert.equal(nosy.text, 'nosy')
+    assert.equal(nosy.replyTo, null)
+
+    // A gif reply in kim's own thread: both the quote and the resolved ref.
+    kimWs.ws.send(JSON.stringify({ type: 'send', gifId: gif.gifId, replyToId: nosy.id }))
+    await settle()
+    const gifReply = kimWs.last('message').message
+    assert.equal(gifReply.replyTo.id, nosy.id)
+    assert.equal(gifReply.replyTo.excerpt, 'nosy')
+    assert.equal(gifReply.attachments.length, 1)
+    assert.equal(gifReply.attachments[0].blobId, gif.blobId)
+    kimWs.ws.close(); leeWs.ws.close()
+  })
+})
+
 // The full-screen viewer is browser-only: no server surface, no store record,
 // nothing over the WS, and this repo has no UI test harness. Asserting on
 // jsdom-rendered markup would test React, not the three properties that matter,
 // each of which is about the browser's own behaviour. So it is verified by hand,
 // and the walkthrough lives here where the rest of the checks are:
 //
-//   1. Curated off: open a thread with a photo or gif in it. Tap the image -
-//      nothing happens. No pointer cursor, no aria-label, no overlay.
-//   2. Curated on (admin: "Curated on" in the thread header): tap the image. It
-//      fills the screen. The URL bar must be unchanged - no #hash, no new path,
-//      no new tab - and the network panel must show no new request, because the
-//      overlay reuses the src the thumbnail already cached.
+//   1. Open any thread with a photo or gif in it, with curated OFF - the viewer
+//      is no longer gated on it. Tap the image: it fills the screen.
+//   2. The URL bar must be unchanged - no #hash, no new path, no new tab - and
+//      the network panel must show no new request, because the overlay reuses
+//      the src the thumbnail already cached.
 //   3. Long-press the full-screen image on a phone: no "Save image" sheet.
 //   4. Close it three ways: the ✕, the Escape key, a tap on the backdrop.
-//   5. Reopen it and walk away. Past IDLE_MS (2 min) the client locks itself:
+//   5. Tap the 🗑 on an image instead: the attachment is removed and the viewer
+//      does NOT open behind the change.
+//   6. Reopen it and walk away. Past IDLE_MS (2 min) the client locks itself:
 //      the viewer AND the chat must both vanish, leaving the job board with
 //      nothing on top of it. This is intended - a long watch is exactly the
 //      case the idle timer exists for, so no keep-alive was added.

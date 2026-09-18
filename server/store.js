@@ -32,6 +32,12 @@ const ADMIN_KEY = '_admin'
 // future UI code) reference this set instead of hardcoding a second copy.
 export const REACTIONS = new Set(['👍', '❤️', '😂', '😮', '😢', '🙏'])
 
+// How much of a quoted message a reply carries. Bounded HERE, at write time,
+// rather than by the UI: the snapshot is denormalised onto every reply record,
+// so an unbounded excerpt would copy a wall of text into the transcript forever
+// and every future read would pay for it.
+export const REPLY_EXCERPT_MAX = 140
+
 export class FileStore {
   constructor(dataDir) {
     this.dir = dataDir
@@ -154,6 +160,7 @@ export class FileStore {
       from: msg.from,          // 'guest' | 'admin'
       text: msg.text ?? '',
       attachments: msg.attachments ?? [], // future multimedia refs; empty today
+      replyTo: msg.replyTo ?? null, // quote snapshot from replySnapshot(), or null
       ts: now,
     }
     return this._serialize(async () => {
@@ -261,7 +268,45 @@ export class FileStore {
     })
   }
 
+  // Build the quote a reply carries: { id, from, excerpt, media } for the
+  // message being answered, or null when there is nothing to quote.
+  //
+  // Two deliberate properties:
+  //
+  //  - The snapshot is built HERE, from the stored record, and never taken from
+  //    the sender's payload. Same reflex as resolveGifRef in index.js: the
+  //    client names a thing by id, the server decides what that thing is. A
+  //    client-supplied quote would let a modified client put words in the other
+  //    person's mouth inside markup that looks system-rendered.
+  //  - It is denormalised onto the reply's own record rather than resolved at
+  //    read time. getSession folds tombstones, so a quoted image-only message
+  //    can fold to a record with nothing left to quote; a quote that renders
+  //    blank is worse than one that keeps saying what was actually quoted.
+  //
+  // The lookup is scoped to ONE session, so a reply can never quote another
+  // thread - by construction, not by a check. Callers must pass the sessionId
+  // they are appending to (for a guest, the one bound to their token).
+  //
+  // ponytail: reads and folds the whole session file per reply, exactly like
+  // reactToMessage. Threads are small and the write queue serializes it; revisit
+  // only if transcripts ever get long.
+  async replySnapshot(sessionId, messageId) {
+    if (!messageId) return null
+    const target = (await this.getSession(sessionId)).find((m) => m.id === messageId)
+    if (!target) return null // unknown id: caller still sends, just without a quote
+    const text = String(target.text ?? '').replace(/\s+/g, ' ').trim()
+    return {
+      id: target.id,
+      from: target.from,
+      excerpt: text.slice(0, REPLY_EXCERPT_MAX),
+      // Lets the UI say "Photo" for an attachment-only message instead of
+      // rendering an empty quote block.
+      media: !!target.attachments?.length,
+    }
+  }
+
   // The CLI restore only knows an attachId. Scan sessions' JSONL for the record
+
   // that carries an attachment with that ref id, return its sessionId.
   async findSessionByAttachment(attachId) {
     for (const sessionId of this._sessionIds()) {

@@ -24,10 +24,14 @@ export async function uploadFile(token, file) {
 // Render a message's attachments. `token` authorizes the <img> src; `onDelete`
 // (attachId) archives one. Archived attachments show a "removed" placeholder.
 //
-// `fullscreen` (true while the curated set is active for this thread) is the
-// only thing that makes an image tappable. With it false the markup is exactly
-// what it has always been: no handler, no cursor change, no viewer reachable.
-export function Attachments({ attachments, token, onDelete, fullscreen }) {
+// Every non-archived image is tappable and opens the viewer. This used to be
+// gated on a `fullscreen` prop wired to the thread's curated flag, which made
+// "can I tap this photo?" depend on a switch the guest cannot see - so the same
+// photo was tappable or not for reasons that looked like a bug. The viewer was
+// always general-purpose; only the gate was specific, so the gate is gone.
+// `curatedActive` still does its real job, which is which gif shelves the picker
+// shows.
+export function Attachments({ attachments, token, onDelete }) {
   const [viewing, setViewing] = useState(null) // { src, alt } | null
   if (!attachments?.length) return null
   return (
@@ -36,7 +40,7 @@ export function Attachments({ attachments, token, onDelete, fullscreen }) {
         const src = `/api/blob/${a.blobId}?token=${token}`
         return a.archived ? (
           // Nothing to show, so nothing to open - the placeholder is never tappable.
-          <div key={a.id} className="rounded-lg bg-black/20 px-3 py-2 text-xs italic text-white/40">
+          <div key={a.id} className="rounded-lg bg-black/25 px-3 py-2 text-xs italic text-white/45">
             🗑 attachment removed
           </div>
         ) : (
@@ -44,13 +48,11 @@ export function Attachments({ attachments, token, onDelete, fullscreen }) {
             <img
               src={src}
               alt={a.name}
-              className={`max-h-60 max-w-full rounded-lg${fullscreen ? ' cursor-zoom-in' : ''}`}
-              {...(fullscreen ? {
-                onClick: () => setViewing({ src, alt: a.name }),
-                role: 'button',
-                tabIndex: 0,
-                'aria-label': `View ${a.name} full screen`,
-              } : {})}
+              className="max-h-60 max-w-full cursor-zoom-in rounded-lg"
+              onClick={() => setViewing({ src, alt: a.name })}
+              role="button"
+              tabIndex={0}
+              aria-label={`View ${a.name} full screen`}
             />
             {onDelete && (
               <button
