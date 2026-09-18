@@ -166,6 +166,44 @@ no remote access, and no link from the cover site. One password here opens every
 conversation ever held, including ones both sides think are gone, which is why
 it is loopback-bound with no override and off unless you start it.
 
+### Running it on the Pi
+
+No build and no `npm install`. Its whole dependency closure is Node built-ins:
+nothing pushes, so `ws` is never imported, and it serves its own HTML, so there
+is no `dist/` to produce. A bare checkout of `server/` runs it.
+
+Leave the running server's checkout alone and use a second worktree pointed at
+the live data directory. Set the SSH port forward up front, because the browser
+you'll use is on your laptop and the service only listens on the Pi's loopback:
+
+```bash
+ssh -L 8081:127.0.0.1:8081 pi@raspberrypi.local     # keep this session open
+cd ~/covert-jobboard-chat && git fetch origin
+git worktree add ../inspector internal-inspector    # one-time
+cd ../inspector/server
+DATA_DIR=~/covert-jobboard-chat/server/data ADMIN_PASSWORD='your-secret' npm run inspect
+```
+
+Then open `http://127.0.0.1:8081` in your own browser. Ctrl-C and close the
+session when you're done. Once this branch is on `main` the worktree is
+unnecessary: `git pull` in the server checkout and `npm run inspect` picks up the
+default `DATA_DIR`.
+
+Two things to get right. Run it as the **same user that owns `server/data`**, or
+it cannot read the transcripts. And use the **same `ADMIN_PASSWORD` the server
+runs with** - if that lives in a systemd unit or a pm2 ecosystem file, read it
+from there rather than retyping it from memory, because a mismatch just looks
+like a wrong password.
+
+Do not put it in pm2 or a systemd unit. Being off unless deliberately started is
+part of what makes it safe to have.
+
+**Never expose port 8081.** Not through the Cloudflare Tunnel that fronts the
+chat, not by port-forwarding. The chat is exposed on purpose and its contents are
+one conversation; this port is every conversation the Pi has ever stored. The SSH
+forward above carries the traffic inside the SSH session, so nothing crosses the
+LAN in cleartext and the Pi opens no second port.
+
 ## Attachments (images & gifs)
 
 Both guest and admin can attach images with the **📎** button in the composer.
