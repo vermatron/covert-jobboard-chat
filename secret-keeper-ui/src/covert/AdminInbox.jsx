@@ -88,12 +88,18 @@ export default function AdminInbox({ session, onLock }) {
     send({ type: 'history-list', sessionId: openId })
   }
 
-  // The list redraws itself from the server's reply, so nothing is assumed here.
-  // Re-opening the thread when it is the one on screen is a second round trip
-  // rather than an optimistic flag: the read-only state is the server's to state.
+  // Restoring a thread is how you get back into it, so it lands you in the
+  // conversation rather than back on the list: the panel closes and the thread
+  // opens. Leaving the list up was the earlier behaviour and it read as "I
+  // restored it and the messages never appeared" - the panel covers the thread
+  // column, so the restored chat was open behind it the whole time.
+  //
+  // `archived: false` is only the optimistic guess that stops the composer
+  // flashing a read-only note; the server's history reply is what settles it.
   function restoreFromList(r) {
     send({ type: 'restore', sessionId: r.sessionId })
-    if (r.sessionId === openId) send({ type: 'open', sessionId: openId })
+    setShowHistory(false)
+    open(r.sessionId, false)
   }
 
   // Same operation as the header button, same confirm: it ends a conversation for
