@@ -9,7 +9,9 @@
 //   archive(sessionId)          -> Promise<void>   retain, hide from active
 //   unarchive(sessionId)        -> Promise<bool>   put it back, stamped restoredAt
 //   listAllFor(guest)           -> meta[]          history panel: live + archived
+//   unlockedFor(guest, except)  -> meta[]          restored threads the guest sees
 //   sessionSummary(sessionId)   -> Promise<row>    count, span, last-message label
+//   replySnapshot(ids, msgId)   -> Promise<quote>  quote, scoped to those sessions
 //   touch/createSession/...      session metadata helpers
 // }
 
@@ -316,26 +318,34 @@ export class FileStore {
   //    can fold to a record with nothing left to quote; a quote that renders
   //    blank is worse than one that keeps saying what was actually quoted.
   //
-  // The lookup is scoped to ONE session, so a reply can never quote another
-  // thread - by construction, not by a check. Callers must pass the sessionId
-  // they are appending to (for a guest, the one bound to their token).
+  // The lookup is scoped to a LIST of sessions the caller has already decided the
+  // sender is allowed to quote from, walked in order, first hit wins. A reply can
+  // never quote a thread outside that list - by construction, not by a check.
   //
-  // ponytail: reads and folds the whole session file per reply, exactly like
-  // reactToMessage. Threads are small and the write queue serializes it; revisit
-  // only if transcripts ever get long.
-  async replySnapshot(sessionId, messageId) {
+  // For the admin that list is the one thread being replied in. For a guest it is
+  // her live session plus the threads unlocked to her, built on the server from
+  // her token, so the widening cannot be pointed at anyone else's conversation.
+  // The reply itself still lands in her live session; only the quote reaches back.
+  //
+  // ponytail: reads and folds a whole session file per candidate, exactly like
+  // reactToMessage. Threads are small, the list is short, and the write queue
+  // serializes it; revisit only if transcripts ever get long.
+  async replySnapshot(sessionIds, messageId) {
     if (!messageId) return null
-    const target = (await this.getSession(sessionId)).find((m) => m.id === messageId)
-    if (!target) return null // unknown id: caller still sends, just without a quote
-    const text = String(target.text ?? '').replace(/\s+/g, ' ').trim()
-    return {
-      id: target.id,
-      from: target.from,
-      excerpt: text.slice(0, REPLY_EXCERPT_MAX),
-      // Lets the UI say "Photo" for an attachment-only message instead of
-      // rendering an empty quote block.
-      media: !!target.attachments?.length,
+    for (const sessionId of sessionIds) {
+      const target = (await this.getSession(sessionId)).find((m) => m.id === messageId)
+      if (!target) continue
+      const text = String(target.text ?? '').replace(/\s+/g, ' ').trim()
+      return {
+        id: target.id,
+        from: target.from,
+        excerpt: text.slice(0, REPLY_EXCERPT_MAX),
+        // Lets the UI say "Photo" for an attachment-only message instead of
+        // rendering an empty quote block.
+        media: !!target.attachments?.length,
+      }
     }
+    return null // unknown id: caller still sends, just without a quote
   }
 
   // The CLI restore only knows an attachId. Scan sessions' JSONL for the record
@@ -441,6 +451,24 @@ export class FileStore {
     return this._sessions()
       .filter((m) => m.guest === guest)
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+  }
+
+  // The threads the admin has handed back to one guest: restored by hand and not
+  // archived since. Oldest first, because the guest reads them above today's
+  // messages in one scroll and a timeline runs forwards.
+  //
+  // No new stored field. `restoredAt && !archived` is already exactly "the admin
+  // went looking for this thread and has not put it away again", so Restore is
+  // the unlock and Archive is the lock, and both already refresh every listing.
+  //
+  // `exceptSessionId` is her live session. It is un-archived and it may well be
+  // restored - a restored thread the admin then speaks in becomes resumable by
+  // the ordinary rule - but it is the thread she is already in, so it must not
+  // also arrive as history above itself.
+  unlockedFor(guest, exceptSessionId) {
+    return this._sessions()
+      .filter((m) => m.guest === guest && m.restoredAt && !m.archived && m.sessionId !== exceptSessionId)
+      .sort((a, b) => a.lastActivityAt - b.lastActivityAt)
   }
 
   // One history row: how big the thread is, when it ran, and the last thing said

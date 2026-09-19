@@ -1035,7 +1035,7 @@ test('a reply stores a server-built quote snapshot, flattened and bounded', asyn
   const long = 'a'.repeat(REPLY_EXCERPT_MAX + 50)
   const orig = await store.append(s.sessionId, { from: 'guest', text: `line one\n\n  line  two ${long}` }, 1000)
 
-  const snap = await store.replySnapshot(s.sessionId, orig.id)
+  const snap = await store.replySnapshot([s.sessionId], orig.id)
   assert.equal(snap.id, orig.id)
   assert.equal(snap.from, 'guest')
   assert.equal(snap.media, false)
@@ -1056,7 +1056,7 @@ test('quoting an attachment-only message gives an empty excerpt with media:true'
     from: 'guest', text: '', attachments: [{ id: 'att-1', kind: 'image', blobId: 'b1' }],
   }, 1000)
 
-  const snap = await store.replySnapshot(s.sessionId, photo.id)
+  const snap = await store.replySnapshot([s.sessionId], photo.id)
   assert.equal(snap.excerpt, '')
   assert.equal(snap.media, true, 'so the UI can say "Photo" instead of rendering an empty quote')
 })
@@ -1065,8 +1065,8 @@ test('an unresolvable replyToId drops the quote and keeps the message', async ()
   const store = await tmpStore()
   const s = await store.createSession('kim', 'Kim', 1000)
 
-  assert.equal(await store.replySnapshot(s.sessionId, 'no-such-message'), null)
-  assert.equal(await store.replySnapshot(s.sessionId, undefined), null)
+  assert.equal(await store.replySnapshot([s.sessionId], 'no-such-message'), null)
+  assert.equal(await store.replySnapshot([s.sessionId], undefined), null)
 
   // What the send path then does with that null: append anyway.
   const rec = await store.append(s.sessionId, { from: 'guest', text: 'still sent', replyTo: null }, 2000)
@@ -1074,15 +1074,15 @@ test('an unresolvable replyToId drops the quote and keeps the message', async ()
   assert.equal(rec.text, 'still sent')
 })
 
-test('replySnapshot cannot reach across threads', async () => {
+test('replySnapshot cannot reach outside the sessions it is given', async () => {
   const store = await tmpStore()
   const a = await store.createSession('kim', 'Kim', 1000)
   const b = await store.createSession('lee', 'Lee', 1000)
   const mine = await store.append(a.sessionId, { from: 'guest', text: 'private' }, 1000)
 
-  assert.equal(await store.replySnapshot(b.sessionId, mine.id), null,
-    'the lookup is scoped to one session, so another thread cannot be quoted')
-  assert.notEqual(await store.replySnapshot(a.sessionId, mine.id), null)
+  assert.equal(await store.replySnapshot([b.sessionId], mine.id), null,
+    'the lookup is scoped to the list the caller passed, so another thread cannot be quoted')
+  assert.notEqual(await store.replySnapshot([a.sessionId], mine.id), null)
 })
 
 test('messages written before replies existed still load', async () => {
@@ -1658,6 +1658,237 @@ test('an archived thread opens read-only: no seen marker moves and a reply is re
 
     const meta = JSON.parse(await fs.readFile(path.join(dataDir, 'sessions.json'), 'utf8'))
     assert.equal(meta[g.sessionId].adminSeenAt, undefined, 'peeking moved no marker')
+    aws.close()
+  })
+})
+
+// --- unlocked history on the guest side -------------------------------------
+
+// One nickname with two conversations: an older one that got superseded and is
+// therefore unreachable to her, and the live one that replaced it. The shape
+// every test below starts from, because unlocking is only interesting once there
+// is something to unlock.
+async function twoThreads(base, nickname, text) {
+  const old = await guestAuth(base, nickname)
+  const gws = await wsOpen(base, old.token)
+  await settle()
+  gws.send(JSON.stringify({ type: 'send', text }))
+  await settle()
+  gws.close()
+  // "New session" is what archives the first one - the same path a guest takes
+  // when they tap New rather than resume.
+  const fresh = await fetch(base + '/api/session/new', {
+    method: 'POST', headers: { authorization: `Bearer ${old.token}` },
+  }).then((r) => r.json())
+  return { old, fresh }
+}
+
+test('a restored thread reaches the guest as a past segment; an archived one does not', async () => {
+  await withServer(async (base) => {
+    const { old, fresh } = await twoThreads(base, 'kim', 'about last tuesday')
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+
+    // Archived: she is told nothing about it, which is the default this app ships.
+    const before = await wsWatch(base, fresh.token)
+    await settle()
+    assert.deepEqual(before.last('history').past, [], 'an archived thread is not hers to read')
+    before.ws.close()
+
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId }))
+    await settle()
+
+    const after = await wsWatch(base, fresh.token)
+    await settle()
+    const h = after.last('history')
+    assert.equal(h.past.length, 1, 'restoring is what shares it')
+    const seg = h.past[0]
+    assert.equal(seg.messages.length, 1)
+    assert.equal(seg.messages[0].text, 'about last tuesday')
+    assert.equal(typeof seg.firstTs, 'number')
+    assert.equal(typeof seg.lastTs, 'number')
+    assert.equal(h.messages.length, 0, 'her live thread is still empty and still separate')
+    after.ws.close()
+    aws.close()
+  })
+})
+
+test("the guest's own live thread is never one of her past segments", async () => {
+  await withServer(async (base) => {
+    const { old, fresh } = await twoThreads(base, 'kim', 'older')
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+    // Restore the old one AND have the admin speak in the live one, so both are
+    // un-archived and one of them carries a restore stamp.
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId }))
+    aws.send(JSON.stringify({ type: 'send', sessionId: fresh.sessionId, text: 'today' }))
+    await settle()
+
+    const g = await wsWatch(base, fresh.token)
+    await settle()
+    const h = g.last('history')
+    assert.equal(h.past.length, 1)
+    assert.notEqual(h.past[0].sessionId, fresh.sessionId, 'the thread she is in is not also history above itself')
+    assert.equal(h.messages.length, 1, 'and it arrives as the live thread, once')
+    g.ws.close()
+    aws.close()
+  })
+})
+
+test('archiving a shared thread takes it back off the guest scroll, live', async () => {
+  await withServer(async (base) => {
+    const { old, fresh } = await twoThreads(base, 'kim', 'older')
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId }))
+    await settle()
+
+    const g = await wsWatch(base, fresh.token)
+    await settle()
+    assert.equal(g.last('history').past.length, 1)
+
+    // Archive is the lock. Her socket is on the OTHER session, so it only hears
+    // about this because the archive handler pushes her a fresh history.
+    aws.send(JSON.stringify({ type: 'archive', sessionId: old.sessionId }))
+    await settle()
+    assert.deepEqual(g.last('history').past, [], 'it leaves the scroll she is looking at')
+    assert.equal(g.last('archived'), undefined, 'and her own thread is untouched')
+
+    const again = await wsWatch(base, fresh.token)
+    await settle()
+    assert.deepEqual(again.last('history').past, [], 'still gone on the next sign-in')
+    again.ws.close()
+    g.ws.close()
+    aws.close()
+  })
+})
+
+test('the guest can quote an unlocked message, and the reply lands in today thread', async () => {
+  await withServer(async (base) => {
+    const { old, fresh } = await twoThreads(base, 'kim', 'bring the blue folder')
+    const a = await adminAuth(base)
+    const { ws: aws, last } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId }))
+    await settle()
+
+    const g = await wsWatch(base, fresh.token)
+    await settle()
+    const quoted = g.last('history').past[0].messages[0]
+    g.ws.send(JSON.stringify({ type: 'send', text: 'found it', replyToId: quoted.id }))
+    await settle()
+
+    const rec = g.last('message').message
+    assert.equal(rec.sessionId, fresh.sessionId, 'she still writes in exactly one thread')
+    assert.equal(rec.replyTo.excerpt, 'bring the blue folder', 'quoting reaches back, writing does not')
+    assert.equal(rec.replyTo.id, quoted.id)
+
+    // And the old thread is where it was: read, not written.
+    aws.send(JSON.stringify({ type: 'open', sessionId: old.sessionId }))
+    await settle()
+    assert.equal(last('history').messages.length, 1, 'nothing was appended to the thread she quoted')
+    g.ws.close()
+    aws.close()
+  })
+})
+
+test("a replyToId from someone else's thread drops the quote and keeps the message", async () => {
+  await withServer(async (base) => {
+    const { old, fresh } = await twoThreads(base, 'kim', 'mine')
+    const lee = await guestAuth(base, 'lee')
+    const lws = await wsWatch(base, lee.token)
+    await settle()
+    lws.ws.send(JSON.stringify({ type: 'send', text: 'not for kim' }))
+    await settle()
+    const theirs = lws.last('message').message
+
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId })) // widened, but only to her own
+    await settle()
+
+    const g = await wsWatch(base, fresh.token)
+    await settle()
+    g.ws.send(JSON.stringify({ type: 'send', text: 'still sent', replyToId: theirs.id }))
+    await settle()
+    const rec = g.last('message').message
+    assert.equal(rec.text, 'still sent', 'losing the quote must not lose what she typed')
+    assert.equal(rec.replyTo, null, 'the widening is her own sessions, never anyone else\'s')
+    g.ws.close(); lws.ws.close(); aws.close()
+  })
+})
+
+test('reading unlocked history moves no clock on it and lights nothing on the cover site', async () => {
+  await withServer(async (base, dataDir) => {
+    // Built by hand rather than from twoThreads, because the admin message has to
+    // land while the thread is still live: an archived thread refuses writes, and
+    // an admin message sent AFTER a restore is fresh news that SHOULD light the
+    // icon. What is being pinned here is the other case - an old exchange handed
+    // back and read.
+    const old = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, old.token)
+    await settle()
+    gws.send(JSON.stringify({ type: 'send', text: 'from the archive' }))
+    await settle()
+    gws.close()
+    await settle()
+
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'send', sessionId: old.sessionId, text: 'and this too' }))
+    await settle()
+    assert.equal((await signals(base)).search, true, 'an unread reply does light it, while the thread is live')
+
+    const fresh = await fetch(base + '/api/session/new', {
+      method: 'POST', headers: { authorization: `Bearer ${old.token}` },
+    }).then((r) => r.json())
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false }, 'archiving clears it')
+
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId }))
+    await settle()
+    aws.close()
+
+    const metaPath = path.join(dataDir, 'sessions.json')
+    const before = JSON.parse(await fs.readFile(metaPath, 'utf8'))[old.sessionId]
+
+    const g = await wsWatch(base, fresh.token)
+    await settle()
+    assert.equal(g.last('history').past[0].messages.length, 2, 'she reads both')
+    g.ws.close()
+    await settle()
+
+    const after = JSON.parse(await fs.readFile(metaPath, 'utf8'))[old.sessionId]
+    assert.equal(after.guestSeenAt, before.guestSeenAt, 'her seen marker belongs to the live thread only')
+    assert.equal(after.lastActivityAt, before.lastActivityAt, 'reading is not activity')
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'a conversation handed back is old news, and old news lights no icon')
+  })
+})
+
+test('restore reaches a guest who is already sitting in the chat', async () => {
+  await withServer(async (base) => {
+    const { old, fresh } = await twoThreads(base, 'kim', 'the one she cannot reach')
+    const g = await wsWatch(base, fresh.token)
+    await settle()
+    assert.deepEqual(g.last('history').past, [])
+
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId }))
+    await settle()
+
+    const h = g.last('history')
+    assert.equal(h.past.length, 1, 'it turns up while she is looking, not on her next sign-in')
+    assert.equal(h.past[0].messages[0].text, 'the one she cannot reach')
+    assert.equal(h.sessionId, fresh.sessionId, 'and the push is addressed to the thread she is in')
+    g.ws.close()
     aws.close()
   })
 })

@@ -7,6 +7,7 @@ import { MessageBubble } from './MessageBubble.jsx'
 import { Composer } from './Composer.jsx'
 import { SessionHistory } from './SessionHistory.jsx'
 import { useChatViewport } from './viewport.js'
+import { useTripleTap } from './tripleTap.js'
 import { dayLabel, fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
@@ -81,12 +82,13 @@ export default function AdminInbox({ session, onLock }) {
 
   // Everything this person has ever had, live and archived. The server derives
   // who that is from the sessionId, so no nickname travels for the lookup.
-  function openHistory() {
+  // Opened by three taps on the dot in the thread header, not by a button.
+  const openHistory = useTripleTap(() => {
     if (!openId) return
     setHistory(null) // "Loading…" rather than the last person's list
     setShowHistory(true)
     send({ type: 'history-list', sessionId: openId })
-  }
+  })
 
   // Restoring a thread is how you get back into it, so it lands you in the
   // conversation rather than back on the list: the panel closes and the thread
@@ -284,12 +286,6 @@ export default function AdminInbox({ session, onLock }) {
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
-                  <button
-                    onClick={openHistory}
-                    className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-chat-muted hover:bg-chat-raised hover:text-chat-text"
-                  >
-                    History
-                  </button>
                   {openArchived ? (
                     // The only action an archived thread offers. Curated and
                     // Archive are both writes the server would refuse.
@@ -320,6 +316,19 @@ export default function AdminInbox({ session, onLock }) {
                       </button>
                     </>
                   )}
+                  {/* Past conversations live behind three taps on this dot, the
+                      same gesture as the cover site's footer. A labelled
+                      "History" button next to a list of dated conversations was
+                      the one control in here that said out loud what the app is
+                      for; everything else in this header reads as chat
+                      furniture. The overlay is already behind a passcode - this
+                      is for the phone that is already unlocked and being held by
+                      someone else. */}
+                  <span
+                    onClick={openHistory}
+                    className="cursor-default select-none px-1.5 text-chat-muted/40"
+                    aria-hidden="true"
+                  >·</span>
                 </div>
               </header>
               <div className="flex-1 space-y-2 overflow-y-auto px-3 py-4">

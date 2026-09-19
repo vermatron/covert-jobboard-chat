@@ -17,6 +17,13 @@ export function SessionHistory({ nickname, rows, openId, onOpen, onRestore, onAr
           <p className="text-xs text-chat-muted">
             {rows ? `${rows.length} ${rows.length === 1 ? 'chat' : 'chats'}` : 'Loading…'}
           </p>
+          {/* Said before the button is pressed, not after. Restore is also what
+              shares a conversation - it turns up in the other person's scroll
+              while they are looking at it - and a control with an effect on
+              someone else's screen has to name that effect. */}
+          {rows?.length > 0 && (
+            <p className="mt-0.5 text-xs text-chat-muted">Restoring a chat shows it to them again</p>
+          )}
         </div>
         <button onClick={onClose} className="shrink-0 text-chat-muted hover:text-chat-text" aria-label="Close history">
           ✕
@@ -63,6 +70,12 @@ function Row({ r, current, onOpen, onRestore, onArchive }) {
           {span(from, r.lastTs)} · {r.count} {r.count === 1 ? 'message' : 'messages'}
         </p>
         {last && <p className="mt-0.5 truncate text-xs text-chat-muted">{who}: {last}</p>}
+        {/* The state of the row, restated as its consequence: a restored thread
+            is one the other person is reading. Archive is how it goes away
+            again, which is the button beside this line. */}
+        {!r.archived && r.restored && (
+          <p className="mt-0.5 text-xs text-chat-accent">{r.nickname} can read this one</p>
+        )}
       </button>
       {/* One action per row, the one its state allows. 44px tall for the same
           reason every other control in the chat is: a thumb, on a phone. */}
