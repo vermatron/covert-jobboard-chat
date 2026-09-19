@@ -5,8 +5,9 @@ import { uploadFile } from './attachments.jsx'
 import { GifPicker } from './gifs.jsx'
 import { MessageBubble } from './MessageBubble.jsx'
 import { Composer } from './Composer.jsx'
+import { SessionHistory } from './SessionHistory.jsx'
 import { useChatViewport } from './viewport.js'
-import { fmt } from './time.js'
+import { dayLabel, fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
 export default function AdminInbox({ session, onLock }) {
@@ -25,6 +26,11 @@ export default function AdminInbox({ session, onLock }) {
   const [gifTab, setGifTab] = useState('general') // which shelf an upload files under
   const [replyTo, setReplyTo] = useState(null) // message being answered, local until sent
   const [highlightId, setHighlightId] = useState(null) // flashed after a quote jump
+  const [showHistory, setShowHistory] = useState(false) // this person's past threads
+  const [history, setHistory] = useState(null) // {guest, rows} from the server; null = loading
+  // An archived thread can be opened from the history panel, to be read. Every
+  // write into one is refused server-side; this drives the UI that matches.
+  const [openArchived, setOpenArchived] = useState(false)
   // Pins the overlay to the part of the screen the keyboard is not covering.
   const { style: viewportStyle } = useChatViewport()
 
@@ -32,6 +38,7 @@ export default function AdminInbox({ session, onLock }) {
 
   const onEvent = useCallback((ev) => {
     if (ev.type === 'inbox') setSessions(ev.sessions)
+    else if (ev.type === 'history-list') setHistory({ guest: ev.guest, rows: ev.rows })
     else if (ev.type === 'gifs') {
       const { type, ...sets } = ev
       setGifSets(sets)
@@ -42,8 +49,10 @@ export default function AdminInbox({ session, onLock }) {
         pendingOpen.current = false
         setOpenId(ev.sessionId); openIdRef.current = ev.sessionId
         setMessages(ev.messages)
+        setOpenArchived(!!ev.archived)
       } else if (ev.sessionId === openIdRef.current) {
         setMessages(ev.messages)
+        setOpenArchived(!!ev.archived)
       }
     } else if (ev.type === 'message' && ev.message.sessionId === openIdRef.current) {
       setMessages((m) => [...m, ev.message])
@@ -55,15 +64,51 @@ export default function AdminInbox({ session, onLock }) {
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }) }, [messages])
   useEffect(() => () => clearTimeout(flashTimer.current), []) // no stray flash after unmount
 
-  function open(id) {
+  function open(id, archived = false) {
     setOpenId(id); openIdRef.current = id
     setMessages([])
+    // Trusted only until the server's history payload lands, which carries the
+    // authoritative flag. Set here so an archived thread never flashes a
+    // composer it will refuse to use.
+    setOpenArchived(archived)
     // A pending reply belongs to the thread it was started in. Dropping it here
     // is what keeps a quote from crossing threads on the client side; the server
     // scopes the lookup anyway, so a stale id would only be silently ignored.
     setReplyTo(null)
     setShowList(false) // collapse the list on mobile so the thread gets the screen
     send({ type: 'open', sessionId: id })
+  }
+
+  // Everything this person has ever had, live and archived. The server derives
+  // who that is from the sessionId, so no nickname travels for the lookup.
+  function openHistory() {
+    if (!openId) return
+    setHistory(null) // "Loading…" rather than the last person's list
+    setShowHistory(true)
+    send({ type: 'history-list', sessionId: openId })
+  }
+
+  // The list redraws itself from the server's reply, so nothing is assumed here.
+  // Re-opening the thread when it is the one on screen is a second round trip
+  // rather than an optimistic flag: the read-only state is the server's to state.
+  function restoreFromList(r) {
+    send({ type: 'restore', sessionId: r.sessionId })
+    if (r.sessionId === openId) send({ type: 'open', sessionId: openId })
+  }
+
+  // Same operation as the header button, same confirm: it ends a conversation for
+  // both people whichever control you used.
+  function archiveFromList(r) {
+    if (!confirm('Archive this chat? It disappears for you and the other person.')) return
+    send({ type: 'archive', sessionId: r.sessionId })
+    if (r.sessionId === openId) clearOpen()
+  }
+
+  function clearOpen() {
+    setOpenId(null); openIdRef.current = null
+    setMessages([])
+    setReplyTo(null)
+    setOpenArchived(false)
   }
 
   function newChat() {
@@ -129,13 +174,14 @@ export default function AdminInbox({ session, onLock }) {
     if (!openId) return
     if (!confirm('Archive this chat? It disappears for you and the other person.')) return
     send({ type: 'archive', sessionId: openId })
-    setOpenId(null); openIdRef.current = null
-    setMessages([])
-    setReplyTo(null)
+    clearOpen()
   }
 
   const openSession = sessions.find((s) => s.sessionId === openId)
+  // An archived thread has no inbox row to read the name off, so fall back to the
+  // history rows, which are the only other place it is listed.
   const openNick = openSession?.nickname
+    || history?.rows?.find((r) => r.sessionId === openId)?.nickname
   // Read off the inbox rows rather than kept as separate state: curatedActive
   // lives on session meta, so the inbox listing already carries it and the
   // server re-sends the inbox whenever it changes. One source of truth.
@@ -181,13 +227,37 @@ export default function AdminInbox({ session, onLock }) {
               onClick={() => open(s.sessionId)}
               className={`block w-full px-4 py-3 text-left hover:bg-white/5 ${openId === s.sessionId ? 'bg-white/10' : ''}`}
             >
-              <p className="font-medium">{s.nickname}</p>
-              <p className="text-xs text-chat-muted">{fmt(s.lastActivityAt)}</p>
+              <p className="flex items-center gap-1.5 font-medium">
+                <span className="truncate">{s.nickname}</span>
+                {/* One nickname can hold two live threads once one has been
+                    restored, so a row needs more than a name to be told apart. */}
+                {s.restoredAt && (
+                  <span className="shrink-0 rounded-full bg-chat-accent/20 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-chat-accent">
+                    restored
+                  </span>
+                )}
+              </p>
+              <p className="text-xs text-chat-muted">{dayLabel(s.lastActivityAt)} · {fmt(s.lastActivityAt)}</p>
             </button>
           ))}
         </aside>
 
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="relative flex min-w-0 flex-1 flex-col">
+          {/* Positioned relative to this column, so on a wide screen the panel
+              covers the thread and leaves the inbox alongside it. It outlives the
+              open thread on purpose: archiving the thread you are reading from the
+              list should not also close the list. */}
+          {showHistory && (
+            <SessionHistory
+              nickname={history?.rows?.[0]?.nickname || openNick}
+              rows={history?.rows || null}
+              openId={openId}
+              onOpen={(r) => { setShowHistory(false); open(r.sessionId, r.archived) }}
+              onRestore={restoreFromList}
+              onArchive={archiveFromList}
+              onClose={() => setShowHistory(false)}
+            />
+          )}
           {!openId ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 text-chat-muted">
               <button onClick={() => setShowList(true)} className="rounded-lg bg-chat-surface px-4 py-2 text-chat-text md:hidden">☰ Threads</button>
@@ -201,25 +271,49 @@ export default function AdminInbox({ session, onLock }) {
                     <Bars3Icon className="h-5 w-5" />
                   </button>
                   <p className="truncate font-semibold">{openNick}</p>
+                  {openArchived && (
+                    <span className="shrink-0 rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-chat-muted">
+                      archived
+                    </span>
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <button
-                    onClick={toggleCurated}
-                    aria-pressed={curatedActive}
-                    className={`rounded-full px-3 py-1.5 text-xs ${
-                      curatedActive
-                        ? 'bg-chat-accent text-white'
-                        : 'bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text'
-                    }`}
+                    onClick={openHistory}
+                    className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-chat-muted hover:bg-chat-raised hover:text-chat-text"
                   >
-                    Curated {curatedActive ? 'on' : 'off'}
+                    History
                   </button>
-                  <button
-                    onClick={archive}
-                    className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-red-300 hover:bg-red-500/20"
-                  >
-                    Archive
-                  </button>
+                  {openArchived ? (
+                    // The only action an archived thread offers. Curated and
+                    // Archive are both writes the server would refuse.
+                    <button
+                      onClick={() => restoreFromList({ sessionId: openId })}
+                      className="rounded-full bg-chat-accent px-3 py-1.5 text-xs text-white hover:bg-chat-accentHi"
+                    >
+                      Restore
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        onClick={toggleCurated}
+                        aria-pressed={curatedActive}
+                        className={`rounded-full px-3 py-1.5 text-xs ${
+                          curatedActive
+                            ? 'bg-chat-accent text-white'
+                            : 'bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text'
+                        }`}
+                      >
+                        Curated {curatedActive ? 'on' : 'off'}
+                      </button>
+                      <button
+                        onClick={archive}
+                        className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-red-300 hover:bg-red-500/20"
+                      >
+                        Archive
+                      </button>
+                    </>
+                  )}
                 </div>
               </header>
               <div className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
@@ -231,38 +325,49 @@ export default function AdminInbox({ session, onLock }) {
                     token={session.token}
                     peerName={openNick}
                     highlighted={highlightId === m.id}
-                    onReply={startReply}
+                    // Read-only comes out of withholding the handlers: no reply
+                    // control, no ⊕, no 🗑. Reactions already on the message still
+                    // render, because they are history too.
+                    onReply={openArchived ? undefined : startReply}
                     onJump={jumpTo}
-                    onReact={react}
-                    onDeleteAttachment={deleteAttachment}
+                    onReact={openArchived ? undefined : react}
+                    onDeleteAttachment={openArchived ? undefined : deleteAttachment}
                   />
                 ))}
                 <div ref={endRef} />
               </div>
-              {showGifs && (
-                <GifPicker
-                  sets={gifSets}
-                  token={session.token}
-                  onPick={pickGif}
-                  onTab={setGifTab}
-                  onClose={() => setShowGifs(false)}
-                />
+              {openArchived ? (
+                <p className="border-t border-chat-line bg-chat-panel px-4 py-3 text-center text-xs text-chat-muted">
+                  Archived · restore it to reply
+                </p>
+              ) : (
+                <>
+                  {showGifs && (
+                    <GifPicker
+                      sets={gifSets}
+                      token={session.token}
+                      onPick={pickGif}
+                      onTab={setGifTab}
+                      onClose={() => setShowGifs(false)}
+                    />
+                  )}
+                  <Composer
+                    text={text}
+                    setText={setText}
+                    onSubmit={submit}
+                    onPickFile={pickFile}
+                    onToggleGifs={toggleGifs}
+                    gifsOpen={showGifs}
+                    placeholder="Reply"
+                    replyTo={replyTo}
+                    self="admin"
+                    peerName={openNick}
+                    onCancelReply={() => setReplyTo(null)}
+                    inputRef={inputRef}
+                    fileRef={fileRef}
+                  />
+                </>
               )}
-              <Composer
-                text={text}
-                setText={setText}
-                onSubmit={submit}
-                onPickFile={pickFile}
-                onToggleGifs={toggleGifs}
-                gifsOpen={showGifs}
-                placeholder="Reply"
-                replyTo={replyTo}
-                self="admin"
-                peerName={openNick}
-                onCancelReply={() => setReplyTo(null)}
-                inputRef={inputRef}
-                fileRef={fileRef}
-              />
             </>
           )}
         </div>

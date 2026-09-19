@@ -70,8 +70,10 @@ npm run codes
   you still resume the same conversation each time. Presence counts as activity:
   authenticating or connecting a socket advances the 60-min clock, so a thread
   you're sitting in quietly doesn't age out from under you. "New session" starts
-  fresh and archives the previous one, so a nickname always has exactly one live
-  thread.
+  fresh and archives the previous one, so a nickname normally has exactly one
+  live thread - the one exception is a thread the admin restored by hand, which
+  survives (see [Archive & restore](#archive--restore)). Either way the guest
+  only ever resumes the newest one and is shown no choice.
 - **Storage**: `MessageStore` interface, backed by append-only JSONL per session
   (`store.js`). Swap for SQLite later without touching callers. "Delete" is
   wired as `archive()` (retains data, hides from listings).
@@ -90,8 +92,65 @@ The admin **Archive chat** button removes a thread from both sides (it vanishes
 from your inbox and, if the guest is connected, they're dropped back to the job
 board). Archiving **retains the data on disk** - it is not deleted.
 
-Restore is intentionally command-line only (no UI), run on the Pi against the
-same `DATA_DIR`:
+### The history panel
+
+**History** in the thread header opens everything one person has ever had, live
+and archived together, newest first. It is scoped to that person: the server
+derives who they are from the open thread's sessionId, so no nickname travels for
+the lookup and there is no global list of everybody.
+
+A row is identified the way a human remembers a conversation, not by its uuid:
+
+```
+Yesterday                      ARCHIVED        [ Restore ]
+9:12 PM - 10:40 PM · 24 messages
+Kim: ok talk tomorrow
+```
+
+The day, the span it ran, how many messages, and the last thing said. Two
+conversations on the same afternoon are told apart by the span, which is exactly
+what the CLI's single last-activity stamp cannot do. The sessionId travels in the
+payload as the handle for open/restore/archive and is never drawn.
+
+Each row carries the one action its state allows: **Restore** on an archived
+thread, **Archive** on a live one. Tapping the row body opens that thread to
+read.
+
+### Opening an archived thread
+
+You can read one, and only read it. There is no composer, no ⊕ reaction button
+and no 🗑 on attachments, and the server refuses `send`, `react`,
+`archive-attachment` and `curated` on an archived session regardless of what a
+client asks for. Reactions already on the messages still render - they are part
+of the transcript. Reading also moves no clocks: `markAdminSeen` no-ops on an
+archived thread, so the guest never learns you went looking.
+
+### What restoring changes
+
+Restore stamps the session `restoredAt`, and that stamp earns it two exemptions:
+
+- **The guest's next "new session" does not archive it.** The supersede loop skips
+  restored threads, so only the un-restored live thread is retired. A deliberate
+  act outranks an automatic one - otherwise an ordinary sign-in would silently
+  undo your restore. This is why one nickname can legitimately hold two live
+  threads, and the admin inbox marks the restored one.
+- **Nothing that predates the restore counts as new activity.** An old unread
+  message does not make the thread resumable again (the guest finished that
+  conversation; she should not be handed it back), and it does not light the
+  search or briefcase icon on the cover job board. Without that second rule,
+  reading history would turn a signal green for every stranger who loads the job
+  board.
+
+Send a message in a restored thread and both exemptions lift: it behaves like any
+other thread from then on. Archiving it again clears the stamp entirely.
+
+None of this touches the 60-minute window, so a restore inside the hour is an
+undo: an archive you didn't mean hands the thread straight back.
+
+### The CLI, still there
+
+Useful when you'd rather not open the overlay at all, and as the fallback if the
+UI won't load. Run on the Pi against the same `DATA_DIR`:
 
 ```bash
 cd server
@@ -100,8 +159,9 @@ npm run chats show <sessionId>    # print an archived chat's messages
 npm run chats restore <sessionId> # un-archive: chat returns to the inbox
 ```
 
-After `restore`, restart the server so the running process reloads metadata
-from disk.
+`npm run chats restore` writes straight to disk behind the running process, so
+restart the server afterwards to make it reload metadata. Restoring from the
+panel needs no restart.
 
 ## Composing, replying, copying
 
@@ -359,7 +419,7 @@ alive, or a signal raised, by tapping an emoji.
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
                         # 60-min window, blob guard + dedup, attachment/reaction
                         # tombstone fold, gif catalogue fold, curated scoping,
-                        # reply quote snapshots
+                        # reply quote snapshots, restore/supersede + history rows
 ```
 
 The curated scoping and reply tests drive the real server over real WebSockets,

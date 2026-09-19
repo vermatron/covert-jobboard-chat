@@ -7,6 +7,9 @@
 //   getSession(sessionId)       -> Promise<msg[]>  ordered
 //   listSessions(guest?)        -> Promise<meta[]> admin inbox; all if no guest
 //   archive(sessionId)          -> Promise<void>   retain, hide from active
+//   unarchive(sessionId)        -> Promise<bool>   put it back, stamped restoredAt
+//   listAllFor(guest)           -> meta[]          history panel: live + archived
+//   sessionSummary(sessionId)   -> Promise<row>    count, span, last-message label
 //   touch/createSession/...      session metadata helpers
 // }
 
@@ -37,6 +40,26 @@ export const REACTIONS = new Set(['👍', '❤️', '😂', '😮', '😢', '�
 // so an unbounded excerpt would copy a wall of text into the transcript forever
 // and every future read would pay for it.
 export const REPLY_EXCERPT_MAX = 140
+
+// How much of the last message a history row carries. Shorter than a reply
+// quote: a row is a label, not a read.
+const SUMMARY_EXCERPT_MAX = 90
+
+// Whether a timestamp counts as NEW activity on a session.
+//
+// A thread the admin restored from the history panel arrives carrying old
+// timestamps, and two derivations read those timestamps to decide whether
+// something is new. Both would misfire on a restore: the cover site's signal
+// icons would light for every visitor because the admin read something, and the
+// two-day unread window would hand the guest back a conversation she had already
+// finished. Neither is allowed to be a consequence of looking.
+//
+// So a restored thread starts silent, and speaks up only once someone sends a
+// message in it after the restore - which writes fresh timestamps and clears
+// this guard on its own. No expiry and no cleanup step, same as isCuratedActive.
+export function countsAsNew(m, ts) {
+  return !!ts && (!m.restoredAt || ts > m.restoredAt)
+}
 
 export class FileStore {
   constructor(dataDir) {
@@ -92,8 +115,14 @@ export class FileStore {
       // than in each caller) covers every path that can create a session -
       // explicit "new session", auth with nothing resumable, and admin
       // starting a thread - without duplicating the archive step three times.
+      //
+      // A thread the admin restored by hand is exempt. Without the exemption the
+      // guest's next ordinary sign-in would silently re-archive whatever the
+      // admin had just gone looking for, so an automatic rule would be quietly
+      // overturning a deliberate one. Same principle as touch() refusing to
+      // revive an archived thread: connecting is not a decision, restoring is.
       for (const m of this._sessions()) {
-        if (m.guest === guest && !m.archived) m.archived = true // retained, just hidden
+        if (m.guest === guest && !m.archived && !m.restoredAt) m.archived = true // retained, just hidden
       }
       this.meta[sessionId] = {
         sessionId, guest, nickname,
@@ -136,9 +165,13 @@ export class FileStore {
   // is still within 2 days — so unread chats don't vanish after an hour.
   _resumable(m, now) {
     if (m.archived) return false
+    // Restore does not touch this window: undo an accidental archive inside the
+    // hour and the thread is handed straight back, which is what undo means.
     if (now - m.lastActivityAt < SIXTY_MIN) return true
-    const hasUnread = (m.lastAdminMsgAt ?? 0) > (m.guestSeenAt ?? m.createdAt)
-    return hasUnread && now - m.lastAdminMsgAt < TWO_DAYS
+    // It does gate the fallback, via countsAsNew - see the comment there.
+    const lastAdmin = m.lastAdminMsgAt ?? 0
+    const hasUnread = countsAsNew(m, lastAdmin) && lastAdmin > (m.guestSeenAt ?? m.createdAt)
+    return hasUnread && now - lastAdmin < TWO_DAYS
   }
 
   // Newest resumable session for a guest; null otherwise (caller offers a new one).
@@ -333,10 +366,14 @@ export class FileStore {
   // admin-side read state before this; it exists so the briefcase signal can
   // tell "guest sent something" apart from "guest sent something and the
   // admin hasn't opened the thread since".
+  //
+  // No-ops on an archived session, mirroring touch(). Reading an archived thread
+  // from the history panel is how you decide whether to restore it, and a list
+  // where looking at a row has side effects is a list nobody can use safely.
   markAdminSeen(sessionId, now) {
     return this._serialize(async () => {
       const m = this.meta[sessionId]
-      if (!m) return
+      if (!m || m.archived) return
       m.adminSeenAt = now
       await this._saveMeta()
     })
@@ -386,9 +423,48 @@ export class FileStore {
       const m = this.meta[sessionId]
       if (m) {
         m.archived = true // retained on disk, just hidden from active listings
+        // Dropping the restore stamp returns the thread to ordinary rules. If it
+        // is restored again later it re-earns the exemption from superseding;
+        // leaving the stamp on would make an archived thread carry an exemption
+        // it is not currently using, which is state waiting to surprise someone.
+        delete m.restoredAt
         await this._saveMeta()
       }
     })
+  }
+
+  // Every session for one nickname, live and archived together, newest first.
+  // listSessions and listArchived each hide half the picture; the history panel
+  // is the one caller that wants both, so it gets its own reader rather than two
+  // calls the client would have to merge and re-sort.
+  listAllFor(guest) {
+    return this._sessions()
+      .filter((m) => m.guest === guest)
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+  }
+
+  // One history row: how big the thread is, when it ran, and the last thing said
+  // in it. The panel identifies threads by these rather than by sessionId, which
+  // labels a row for the machine and tells the person deciding which
+  // conversation they meant nothing at all.
+  //
+  // Reads the transcript, so it runs per nickname when the panel opens and never
+  // on a hot path. A missing or empty file is a zero-count row rather than a
+  // failure: a session can exist in meta with nothing appended to it yet, which
+  // is exactly what admin "+ New" leaves behind if nobody types.
+  async sessionSummary(sessionId) {
+    const messages = await this.getSession(sessionId)
+    const last = messages[messages.length - 1]
+    return {
+      count: messages.length,
+      firstTs: messages[0]?.ts ?? null,
+      lastTs: last?.ts ?? null,
+      lastFrom: last?.from ?? null,
+      lastText: (last?.text ?? '').slice(0, SUMMARY_EXCERPT_MAX),
+      // Lets a row say "Photo" instead of rendering an empty excerpt, same as
+      // replySnapshot's media flag.
+      lastMedia: !!last?.attachments?.length,
+    }
   }
 
   // Archived sessions, newest first — for the restore CLI.
@@ -399,11 +475,18 @@ export class FileStore {
   }
 
   // Restore an archived session back to active. Returns true if it existed.
-  async unarchive(sessionId) {
+  //
+  // The stamp is the whole mechanism behind restore, not bookkeeping: it exempts
+  // the thread from being superseded by the guest's next new session, and it
+  // marks everything already in the thread as old (see countsAsNew). One field,
+  // both behaviours derived from it, nothing to migrate on existing data - an
+  // absent stamp means "never restored", which is true of every session today.
+  async unarchive(sessionId, now = Date.now()) {
     return this._serialize(async () => {
       const m = this.meta[sessionId]
       if (!m) return false
       m.archived = false
+      m.restoredAt = now
       await this._saveMeta()
       return true
     })

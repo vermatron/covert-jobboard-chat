@@ -1431,3 +1431,233 @@ test('lamp taps are rate limited without blocking honest use', async () => {
     assert.equal(blocked.status, 404, 'past the budget it looks like no feature')
   })
 })
+
+// --- history: restore, and what auto-archive does around it -----------------
+// The rule these guard: creating a session retires the thread it supersedes, and
+// never one the admin restored by hand. Without that, the guest's next ordinary
+// sign-in silently undoes the admin's restore.
+
+test('a new session archives the live thread and leaves a restored one alone', async () => {
+  const s = await tmpStore()
+  const t = Date.now() - 5 * SIXTY_MIN
+
+  const first = await s.createSession('kim', 'kim', t)
+  await s.archive(first.sessionId)
+  await s.unarchive(first.sessionId, t + 1000) // the admin went looking for it
+
+  const second = await s.createSession('kim', 'kim', t + 2000)
+  assert.equal(s.getMeta(first.sessionId).archived, false,
+    'the restored thread is exempt: a deliberate act outranks an automatic one')
+  assert.equal(s.getMeta(second.sessionId).restoredAt, undefined,
+    'an ordinary new session carries no stamp, exactly like every session on disk today')
+
+  const third = await s.createSession('kim', 'kim', t + 3000)
+  assert.equal(s.getMeta(second.sessionId).archived, true, 'the un-restored live thread is superseded')
+  assert.equal(s.getMeta(first.sessionId).archived, false, 'and the restored one still is not')
+
+  const live = s.listSessions('kim').map((m) => m.sessionId)
+  assert.deepEqual([...live].sort(), [first.sessionId, third.sessionId].sort())
+})
+
+test('a restored thread does not become the guest\'s thread on the strength of an old unread', async () => {
+  const s = await tmpStore()
+  const now = Date.now()
+  const old = now - 3 * SIXTY_MIN
+
+  const sess = await s.createSession('kim', 'kim', old)
+  await s.append(sess.sessionId, { from: 'admin', text: 'you there?' }, old + 1000)
+  assert.equal(s.activeSessionFor('kim', now)?.sessionId, sess.sessionId,
+    'the 2-day unread fallback is what makes this resumable at 3 hours')
+
+  await s.archive(sess.sessionId)
+  await s.unarchive(sess.sessionId, now)
+  assert.equal(s.activeSessionFor('kim', now), null,
+    'restoring is a read: it must not hand the guest back a conversation she finished')
+
+  await s.append(sess.sessionId, { from: 'admin', text: 'remember this?' }, now + 1000)
+  assert.equal(s.activeSessionFor('kim', now + 2000)?.sessionId, sess.sessionId,
+    'speaking in a restored thread is what offers it back')
+})
+
+test('an archive undone inside the hour is resumable immediately', async () => {
+  const s = await tmpStore()
+  const now = Date.now()
+  const sess = await s.createSession('kim', 'kim', now - 10 * 60 * 1000)
+
+  await s.archive(sess.sessionId) // fat finger
+  await s.unarchive(sess.sessionId, now)
+  assert.equal(s.activeSessionFor('kim', now)?.sessionId, sess.sessionId,
+    'the 60-min window is untouched by restore, which is what undo has to mean')
+})
+
+test('archiving a restored thread drops the stamp, and restoring it again re-earns it', async () => {
+  const s = await tmpStore()
+  const now = Date.now()
+  const sess = await s.createSession('kim', 'kim', now)
+
+  await s.archive(sess.sessionId)
+  await s.unarchive(sess.sessionId, now)
+  assert.equal(typeof s.getMeta(sess.sessionId).restoredAt, 'number')
+
+  await s.archive(sess.sessionId)
+  assert.equal(s.getMeta(sess.sessionId).restoredAt, undefined,
+    'an archived thread must not carry an exemption it is not using')
+
+  await s.unarchive(sess.sessionId, now + 1)
+  assert.equal(s.getMeta(sess.sessionId).restoredAt, now + 1)
+})
+
+test('markAdminSeen no-ops on an archived session, so reading history writes nothing', async () => {
+  const s = await tmpStore()
+  const now = Date.now()
+  const sess = await s.createSession('kim', 'kim', now)
+  await s.archive(sess.sessionId)
+
+  await s.markAdminSeen(sess.sessionId, now + 1000)
+  assert.equal(s.getMeta(sess.sessionId).adminSeenAt, undefined)
+})
+
+test('listAllFor is one person\'s whole history, newest first; sessionSummary labels each row', async () => {
+  const s = await tmpStore()
+  const now = Date.now()
+
+  const older = await s.createSession('kim', 'kim', now - 2 * SIXTY_MIN)
+  await s.append(older.sessionId, { from: 'guest', text: 'first' }, now - 2 * SIXTY_MIN + 100)
+  await s.append(older.sessionId, { from: 'admin', text: 'ok talk tomorrow' }, now - 2 * SIXTY_MIN + 200)
+  await s.archive(older.sessionId)
+  const newer = await s.createSession('kim', 'kim', now)
+  await s.createSession('sam', 'sam', now) // somebody else entirely
+
+  const rows = s.listAllFor('kim')
+  assert.deepEqual(rows.map((m) => m.sessionId), [newer.sessionId, older.sessionId],
+    'live and archived together, newest first')
+
+  const summary = await s.sessionSummary(older.sessionId)
+  assert.equal(summary.count, 2)
+  assert.equal(summary.firstTs, now - 2 * SIXTY_MIN + 100)
+  assert.equal(summary.lastTs, now - 2 * SIXTY_MIN + 200)
+  assert.equal(summary.lastFrom, 'admin')
+  assert.equal(summary.lastText, 'ok talk tomorrow')
+  assert.equal(summary.lastMedia, false)
+
+  // A session with nothing appended is a real state: admin "+ New" that nobody
+  // typed in. It has to render as a row, not blow up the panel.
+  const empty = await s.sessionSummary(newer.sessionId)
+  assert.deepEqual(empty, { count: 0, firstTs: null, lastTs: null, lastFrom: null, lastText: '', lastMedia: false })
+})
+
+test('restoring a thread lights nothing on the cover site', async () => {
+  await withServer(async (base, dataDir) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+
+    aws.send(JSON.stringify({ type: 'send', sessionId: g.sessionId, text: 'left you a note' }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: true, briefcase: false },
+      'an unread admin message is what the search icon is for')
+
+    aws.send(JSON.stringify({ type: 'archive', sessionId: g.sessionId }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+
+    aws.send(JSON.stringify({ type: 'restore', sessionId: g.sessionId }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false },
+      'a stranger loading the job board must not be able to see that the admin read history')
+
+    // And the guard lifts the moment something actually happens in the thread.
+    aws.send(JSON.stringify({ type: 'send', sessionId: g.sessionId, text: 'still here' }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: true, briefcase: false })
+
+    const meta = JSON.parse(await fs.readFile(path.join(dataDir, 'sessions.json'), 'utf8'))
+    assert.equal(typeof meta[g.sessionId].restoredAt, 'number', 'the stamp is what the guard reads')
+    aws.close()
+  })
+})
+
+test('the history panel lists a person\'s threads with what a human needs to tell them apart', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'kim')
+    const { ws: gws } = await wsWatch(base, g.token)
+    await settle()
+    gws.send(JSON.stringify({ type: 'send', text: 'the first conversation' }))
+    await settle()
+    gws.close()
+
+    // "New session" archives the first one, which is how history accumulates.
+    const fresh = await fetch(base + '/api/session/new', {
+      method: 'POST', headers: { authorization: `Bearer ${g.token}` },
+    }).then((r) => r.json())
+
+    const a = await adminAuth(base)
+    const { ws: aws, last } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'history-list', sessionId: fresh.sessionId }))
+    await settle()
+
+    const payload = last('history-list')
+    assert.equal(payload.guest, 'kim', 'derived from the sessionId, not taken from the client')
+    assert.equal(payload.rows.length, 2)
+    const [live, archived] = payload.rows
+    assert.equal(live.sessionId, fresh.sessionId)
+    assert.equal(live.archived, false)
+    assert.equal(live.count, 0, 'each thread is its own transcript, not a shared one')
+    assert.equal(archived.archived, true)
+    // The four things a row is identified by, none of them a uuid.
+    assert.equal(archived.count, 1)
+    assert.equal(typeof archived.firstTs, 'number')
+    assert.equal(typeof archived.lastTs, 'number')
+    assert.equal(archived.lastText, 'the first conversation')
+    assert.equal(archived.lastFrom, 'guest')
+
+    // Restore it: two live threads for one nickname, and the guest still gets one.
+    aws.send(JSON.stringify({ type: 'restore', sessionId: archived.sessionId }))
+    await settle()
+    const inbox = last('inbox').sessions.filter((s) => s.guest === 'kim')
+    assert.equal(inbox.length, 2, 'the admin sees both')
+    assert.equal(last('history-list').rows[1].archived, false, 'the row redraws as live')
+
+    const again = await guestAuth(base, 'kim')
+    assert.equal(again.resumed, true)
+    assert.equal(again.sessionId, fresh.sessionId, 'the guest resumes the newest, shown no choice')
+    aws.close()
+  })
+})
+
+test('an archived thread opens read-only: no seen marker moves and a reply is refused', async () => {
+  await withServer(async (base, dataDir) => {
+    const g = await guestAuth(base, 'kim')
+    const { ws: gws } = await wsWatch(base, g.token)
+    await settle()
+    gws.send(JSON.stringify({ type: 'send', text: 'are you there' }))
+    await settle()
+    gws.close()
+
+    const a = await adminAuth(base)
+    const { ws: aws, last } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'archive', sessionId: g.sessionId })) // archived unread
+    await settle()
+
+    aws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId })) // peek from the panel
+    await settle()
+    const history = last('history')
+    assert.equal(history.archived, true, 'the client is told, rather than inferring it from a missing row')
+    assert.equal(history.messages.length, 1, 'the transcript is readable')
+
+    aws.send(JSON.stringify({ type: 'send', sessionId: g.sessionId, text: 'this must not land' }))
+    aws.send(JSON.stringify({ type: 'react', sessionId: g.sessionId, messageId: history.messages[0].id, emoji: '👍' }))
+    await settle()
+    aws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    assert.equal(last('history').messages.length, 1, 'no write reaches an archived thread')
+    assert.deepEqual(last('history').messages[0].reactions, undefined)
+
+    const meta = JSON.parse(await fs.readFile(path.join(dataDir, 'sessions.json'), 'utf8'))
+    assert.equal(meta[g.sessionId].adminSeenAt, undefined, 'peeking moved no marker')
+    aws.close()
+  })
+})

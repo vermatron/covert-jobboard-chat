@@ -8,7 +8,7 @@ import crypto from 'node:crypto'
 import { promises as fs, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
-import { FileStore, REACTIONS } from './store.js'
+import { FileStore, REACTIONS, countsAsNew } from './store.js'
 import { BlobStore, TooLarge, BadType } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, toWire } from './lamps.js'
@@ -192,22 +192,58 @@ async function contribute(attachments, by, set, now) {
   return created
 }
 
+// One history row per session for a nickname, live and archived together, for
+// the admin's history panel. Each row carries a summary, which means reading the
+// transcript - so this runs when the panel opens, scoped to one person, and
+// never on a hot path.
+async function historyRows(guest) {
+  const rows = []
+  for (const m of store.listAllFor(guest)) {
+    rows.push({
+      sessionId: m.sessionId, // the handle for open/restore/archive; never rendered
+      nickname: m.nickname,
+      archived: !!m.archived,
+      restored: !!m.restoredAt,
+      createdAt: m.createdAt,
+      lastActivityAt: m.lastActivityAt,
+      ...(await store.sessionSummary(m.sessionId)),
+    })
+  }
+  return rows
+}
+
+// Admin message types that write, and are therefore refused on an archived
+// thread. The history panel opens an archived thread to be read - 'open' and
+// 'history-list' are reads and are not in here. 'archive' is a write but must
+// stay allowed, or archiving an already-archived row would fail instead of being
+// the no-op it is.
+const ARCHIVED_REFUSES = new Set(['send', 'react', 'archive-attachment', 'curated'])
+
 wss.on('connection', (ws, req, auth) => {
   if (auth.role === 'admin') {
     adminSockets.add(ws)
     ws.on('close', () => adminSockets.delete(ws))
     ws.on('message', async (raw) => {
       const m = JSON.parse(raw)
+      // Reading an archived thread must not be able to turn into writing one.
+      // Guarded here rather than only in the UI because the client is not the
+      // thing being trusted, and because a write would bump lastActivityAt on a
+      // thread that is hidden from every listing.
+      if (ARCHIVED_REFUSES.has(m.type) && store.getMeta(m.sessionId)?.archived) return
       if (m.type === 'inbox') {
         ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
       } else if (m.type === 'open') {
         ws.openSessionId = m.sessionId // this socket is now watching this thread
-        await store.markAdminSeen(m.sessionId, Date.now())
+        await store.markAdminSeen(m.sessionId, Date.now()) // no-op if archived
         ws.send(JSON.stringify({
           type: 'history',
           sessionId: m.sessionId,
           messages: await store.getSession(m.sessionId),
           curatedActive: store.isCuratedActive(m.sessionId),
+          // So the client can swap the composer for a note. It could infer this
+          // from the thread's absence in the inbox, but inferring a read-only
+          // state from a missing row is the kind of thing that breaks quietly.
+          archived: !!store.getMeta(m.sessionId)?.archived,
         }))
       } else if (m.type === 'gifs') {
         ws.send(JSON.stringify(await gifPayload(setsFor('admin'))))
@@ -287,13 +323,34 @@ wss.on('connection', (ws, req, auth) => {
             curatedActive: store.isCuratedActive(sess.sessionId),
           }))
         }
+      } else if (m.type === 'history-list') {
+        // Scoped to the person whose thread is open. The guest is derived from
+        // the sessionId rather than taken from the client, so the panel can only
+        // be pointed at someone the admin is already looking at, and no nickname
+        // string has to travel for a lookup.
+        const guest = store.getMeta(m.sessionId)?.guest
+        if (!guest) return
+        ws.send(JSON.stringify({ type: 'history-list', guest, rows: await historyRows(guest) }))
+      } else if (m.type === 'restore') {
+        // Not symmetric with archive, on purpose: no guest is notified and no
+        // guest socket exists to notify. Restoring is a read of history, and the
+        // other side must not be able to tell it happened - which is also why the
+        // stamp countsAsNew reads is written here (see store.js).
+        if (!await store.unarchive(m.sessionId, Date.now())) return
+        const guest = store.getMeta(m.sessionId)?.guest
+        sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() })
+        if (guest) ws.send(JSON.stringify({ type: 'history-list', guest, rows: await historyRows(guest) }))
       } else if (m.type === 'archive') {
+        const guest = store.getMeta(m.sessionId)?.guest
         await store.archive(m.sessionId)
         // Kick the guest out of this thread on their side too, then close them.
         const guests = guestSockets.get(m.sessionId)
         sendTo(guests, { type: 'archived' })
         for (const g of guests || []) g.close()
         sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() })
+        // The panel may be open on this very list, and the row that just changed
+        // is one of its own.
+        if (guest) ws.send(JSON.stringify({ type: 'history-list', guest, rows: await historyRows(guest) }))
       }
     })
     ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
@@ -498,6 +555,11 @@ const INDEX_FILE = path.join(UI_DIR, 'index.html')
 // last-seen marker, in a non-archived thread. Bit B: any non-archived thread
 // has guest messages newer than the admin's last-seen marker for it. Both are
 // global (nobody is authenticated at page load) and identical for everyone.
+//
+// countsAsNew is what keeps a restore off the cover site. A thread the admin
+// pulled out of history is live again, so it lands in this loop carrying an old
+// unread message - and without the guard, a stranger loading the job board would
+// watch an icon go green because the admin read something.
 function computeSignals() {
   let mailWaiting = false   // -> search icon
   let unopened = false      // -> briefcase icon
@@ -505,11 +567,11 @@ function computeSignals() {
     if (m.guest === SIGNAL_NICKNAME) {
       const lastAdmin = m.lastAdminMsgAt ?? 0
       const lastSeen = m.guestSeenAt ?? m.createdAt ?? 0
-      if (lastAdmin > lastSeen) mailWaiting = true
+      if (countsAsNew(m, lastAdmin) && lastAdmin > lastSeen) mailWaiting = true
     }
     const lastGuest = m.lastGuestMsgAt ?? 0
     const lastAdminSeen = m.adminSeenAt ?? 0
-    if (lastGuest > lastAdminSeen) unopened = true
+    if (countsAsNew(m, lastGuest) && lastGuest > lastAdminSeen) unopened = true
   }
   return { mailWaiting, unopened }
 }
