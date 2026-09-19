@@ -5,6 +5,7 @@ import { uploadFile } from './attachments.jsx'
 import { GifPicker } from './gifs.jsx'
 import { MessageBubble } from './MessageBubble.jsx'
 import { Composer } from './Composer.jsx'
+import { useChatViewport } from './viewport.js'
 import { fmt, roundToQuarterHour } from './time.js'
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
@@ -25,6 +26,8 @@ export default function GuestChat({ session, setSession, onLock }) {
   const inputRef = useRef(null)
   const endRef = useRef(null)
   const flashTimer = useRef(null)
+  // Pins the overlay to the part of the screen the keyboard is not covering.
+  const { style: viewportStyle } = useChatViewport()
 
   const onEvent = useCallback((ev) => {
     if (ev.type === 'history') {
@@ -51,7 +54,7 @@ export default function GuestChat({ session, setSession, onLock }) {
 
   const { ready, send } = useChatSocket(session.token, onEvent)
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages])
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }) }, [messages])
   useEffect(() => () => clearTimeout(flashTimer.current), []) // no stray flash after unmount
 
   // Tapping a quote brings the original into view. Everything is already in the
@@ -76,6 +79,11 @@ export default function GuestChat({ session, setSession, onLock }) {
     send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })
     setText('')
     setReplyTo(null)
+    // Keeps the keyboard up for the next message. The send button already
+    // refuses to take focus; this covers the on-screen Enter key, which submits
+    // the form and in some browsers blurs the field on the way. Allowed to
+    // refocus because it runs inside the user's own gesture.
+    inputRef.current?.focus()
   }
 
   async function pickFile(e) {
@@ -119,82 +127,92 @@ export default function GuestChat({ session, setSession, onLock }) {
   }
 
   return (
-    <div className="fixed inset-0 z-40 flex flex-col bg-chat-bg text-chat-text">
-      <header className="flex items-center justify-between gap-2 border-b border-chat-line bg-chat-panel px-3 py-2.5">
-        <div className="min-w-0">
-          <p className="truncate font-semibold">{session.nickname}</p>
-          <p className="text-xs text-chat-muted">
-            {ready ? 'connected' : 'connecting…'}
-            {adminLastLoginAt && <span> · {fmt(roundToQuarterHour(adminLastLoginAt))}</span>}
-          </p>
-        </div>
-        {/* Compact enough to leave the nickname room on a narrow phone: one
-            short label and one icon, not two text buttons. */}
-        <div className="flex shrink-0 items-center gap-2">
-          <button
-            onClick={newSession}
-            className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-chat-muted hover:bg-chat-raised hover:text-chat-text"
-          >
-            New
-          </button>
-          <button
-            onClick={onLock}
-            aria-label="Close chat"
-            className="grid h-9 w-9 place-items-center rounded-full bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text"
-          >
-            <XMarkIcon className="h-5 w-5" />
-          </button>
-        </div>
-      </header>
-
-      <div className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
-        {messages.map((m, i) => (
-          <div key={m.id}>
-            {i === unreadIdx && (
-              <div className="my-3 flex items-center gap-2 text-xs text-chat-accent">
-                <span className="h-px flex-1 bg-chat-accent/40" />
-                New messages
-                <span className="h-px flex-1 bg-chat-accent/40" />
-              </div>
-            )}
-            <MessageBubble
-              m={m}
-              self="guest"
-              token={session.token}
-              highlighted={highlightId === m.id}
-              onReply={startReply}
-              onJump={jumpTo}
-              onReact={react}
-              onDeleteAttachment={deleteAttachment}
-            />
+    <>
+      {/* The chat is only as tall as the visible area, so while the keyboard
+          slides in or out there are pixels it does not cover. Without this they
+          are the cover job board, which is the "homepage lurking behind the
+          keyboard" flash. Full-screen, chat-coloured, below the chat. */}
+      <div aria-hidden="true" className="fixed inset-0 z-30 bg-chat-bg" />
+      <div
+        className="fixed inset-x-0 top-0 z-40 flex h-full flex-col overflow-hidden bg-chat-bg text-chat-text"
+        style={viewportStyle}
+      >
+        <header className="flex items-center justify-between gap-2 border-b border-chat-line bg-chat-panel px-3 py-2.5">
+          <div className="min-w-0">
+            <p className="truncate font-semibold">{session.nickname}</p>
+            <p className="text-xs text-chat-muted">
+              {ready ? 'connected' : 'connecting…'}
+              {adminLastLoginAt && <span> · {fmt(roundToQuarterHour(adminLastLoginAt))}</span>}
+            </p>
           </div>
-        ))}
-        <div ref={endRef} />
-      </div>
-
-      {showGifs && (
-        <GifPicker
-          sets={gifSets}
-          token={session.token}
-          onPick={pickGif}
-          onClose={() => setShowGifs(false)}
+          {/* Compact enough to leave the nickname room on a narrow phone: one
+              short label and one icon, not two text buttons. */}
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              onClick={newSession}
+              className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-chat-muted hover:bg-chat-raised hover:text-chat-text"
+            >
+              New
+            </button>
+            <button
+              onClick={onLock}
+              aria-label="Close chat"
+              className="grid h-9 w-9 place-items-center rounded-full bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text"
+            >
+              <XMarkIcon className="h-5 w-5" />
+            </button>
+          </div>
+        </header>
+  
+        <div className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
+          {messages.map((m, i) => (
+            <div key={m.id}>
+              {i === unreadIdx && (
+                <div className="my-3 flex items-center gap-2 text-xs text-chat-accent">
+                  <span className="h-px flex-1 bg-chat-accent/40" />
+                  New messages
+                  <span className="h-px flex-1 bg-chat-accent/40" />
+                </div>
+              )}
+              <MessageBubble
+                m={m}
+                self="guest"
+                token={session.token}
+                highlighted={highlightId === m.id}
+                onReply={startReply}
+                onJump={jumpTo}
+                onReact={react}
+                onDeleteAttachment={deleteAttachment}
+              />
+            </div>
+          ))}
+          <div ref={endRef} />
+        </div>
+  
+        {showGifs && (
+          <GifPicker
+            sets={gifSets}
+            token={session.token}
+            onPick={pickGif}
+            onClose={() => setShowGifs(false)}
+          />
+        )}
+  
+        <Composer
+          text={text}
+          setText={setText}
+          onSubmit={submit}
+          onPickFile={pickFile}
+          onToggleGifs={toggleGifs}
+          gifsOpen={showGifs}
+          placeholder="Message"
+          replyTo={replyTo}
+          self="guest"
+          onCancelReply={() => setReplyTo(null)}
+          inputRef={inputRef}
+          fileRef={fileRef}
         />
-      )}
-
-      <Composer
-        text={text}
-        setText={setText}
-        onSubmit={submit}
-        onPickFile={pickFile}
-        onToggleGifs={toggleGifs}
-        gifsOpen={showGifs}
-        placeholder="Message"
-        replyTo={replyTo}
-        self="guest"
-        onCancelReply={() => setReplyTo(null)}
-        inputRef={inputRef}
-        fileRef={fileRef}
-      />
-    </div>
+      </div>
+    </>
   )
 }

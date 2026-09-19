@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useChatViewport } from './viewport.js'
 
 // In-page passcode overlay. No URL change. Guest = code + nickname.
 // Admin toggle switches to the separate admin code (no nickname).
@@ -9,6 +10,10 @@ export default function Passcode({ onEnter, onClose }) {
   const [nickname, setNickname] = useState('')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
+  // Same keyboard treatment as the chat: the card has to centre inside the part
+  // of the screen the keyboard is not covering, and the cover site must not
+  // scroll away underneath while a field is focused.
+  const { style: viewportStyle } = useChatViewport()
 
   async function submit(e) {
     e.preventDefault()
@@ -37,7 +42,8 @@ export default function Passcode({ onEnter, onClose }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+      className="fixed inset-x-0 top-0 z-50 flex h-full items-center justify-center bg-black/70 backdrop-blur-sm"
+      style={viewportStyle}
       onClick={onClose}
     >
       <form
