@@ -1,5 +1,6 @@
 import { PaperAirplaneIcon, PhotoIcon, XMarkIcon } from '@heroicons/react/24/solid'
 import { GifButton } from './gifs.jsx'
+import { useVisualViewport } from './viewport.js'
 
 // The composer, shared by GuestChat and AdminInbox.
 //
@@ -19,13 +20,16 @@ export function Composer({
   text, setText, onSubmit, onPickFile, onToggleGifs, gifsOpen,
   placeholder, replyTo, self, peerName, onCancelReply, inputRef, fileRef,
 }) {
+  const { keyboard } = useVisualViewport()
   return (
     <form
       onSubmit={onSubmit}
       className="border-t border-chat-line bg-chat-panel px-2 pt-2 sm:px-3"
       // Keeps the row off the home indicator on a notched phone; the max() means
-      // it is a no-op everywhere else.
-      style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
+      // it is a no-op everywhere else. With the keyboard up there is no home
+      // indicator to clear - iOS keeps reporting the inset anyway, and honouring
+      // it there just floats the row on a dead band of panel colour.
+      style={{ paddingBottom: keyboard ? '0.5rem' : 'max(0.5rem, env(safe-area-inset-bottom))' }}
     >
       {replyTo && <ReplyPreview replyTo={replyTo} self={self} peerName={peerName} onCancel={onCancelReply} />}
       <div className="flex items-center gap-1.5">
@@ -46,12 +50,23 @@ export function Composer({
           onChange={(e) => setText(e.target.value)}
           placeholder={placeholder}
           enterKeyHint="send"
-          className="h-11 min-w-0 flex-1 rounded-full bg-chat-surface px-4 text-[15px] text-chat-text outline-none placeholder-chat-muted focus:bg-chat-raised"
+          // 16px is not a taste call. Safari zooms the page when it focuses a
+          // field with a smaller font, and it does not zoom back out on blur -
+          // you are left pinching a permanently wide, side-scrolling chat. The
+          // row was measured at 320px with this size; the field still gets
+          // ~150px.
+          className="h-11 min-w-0 flex-1 rounded-full bg-chat-surface px-4 text-base text-chat-text outline-none placeholder-chat-muted focus:bg-chat-raised"
         />
         <button
           type="submit"
           disabled={!text.trim()}
           aria-label="Send"
+          // The keyboard is up exactly as long as the field holds focus, so the
+          // send tap must not take it. Cancelling mousedown stops the focus
+          // moving and still lets the click through, which is what submits. It
+          // matters twice over: the button disables itself the moment the draft
+          // clears, and focus on a disabling button falls to <body>.
+          onMouseDown={(e) => e.preventDefault()}
           className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-chat-accent text-white transition-colors hover:bg-chat-accentHi disabled:bg-chat-surface disabled:text-chat-muted"
         >
           <PaperAirplaneIcon className="h-5 w-5" />

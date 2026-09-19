@@ -1214,6 +1214,26 @@ test('a guest cannot quote another thread, and a reply can still carry an attach
 //      case the idle timer exists for, so no keep-alive was added.
 test('full-screen viewer is verified by hand in a browser, not asserted here', { skip: 'see the walkthrough comment above; no UI test harness in this repo' }, () => {})
 
+// The keyboard is browser-only for the same reasons, and it has to be a real
+// phone: a desktop browser has no software keyboard, so the visual viewport
+// never shrinks and none of this can go wrong there. On an actual phone, in
+// portrait:
+//
+//   1. Tap the message field. The composer must end up sitting on the keyboard,
+//      with the chat header still visible at the top. No band of job board
+//      anywhere, not even for the moment the keyboard slides in.
+//   2. Nothing may zoom. If the page gets wider and starts scrolling sideways,
+//      a field is under 16px again.
+//   3. Type and send, three times, without tapping the field in between. The
+//      keyboard must stay up the whole time.
+//   4. Send with the keyboard's own Enter key too: same thing.
+//   5. Swipe the keyboard down. The chat must grow back to the full screen.
+//   6. Close the chat. The job board must be where you left it, at the scroll
+//      position it had before the passcode overlay opened.
+//   7. Repeat on the admin side, including with the thread list open: the
+//      slide-over and its backdrop stop at the keyboard, not behind it.
+test('the phone keyboard is verified by hand on a phone, not asserted here', { skip: 'see the walkthrough comment above; needs a real software keyboard' }, () => {})
+
 test('rate limiter refuses after max attempts in window', () => {
   const rl = new RateLimiter({ max: 3, windowMs: 1000 })
   assert.equal(rl.allow('ip', 0), true)

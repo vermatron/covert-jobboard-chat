@@ -151,6 +151,42 @@ accent is blue rather than green because green already means "there's something
 waiting" on the cover site. Repainting the chat is therefore contained - every
 `chat-` class lives under `src/covert/`.
 
+## The phone keyboard
+
+`position: fixed; inset: 0` is measured against the layout viewport, and the
+layout viewport does not shrink when the software keyboard opens. Only the visual
+viewport does. So on a phone the chat overlay stayed the full height of the
+screen with a third of it behind the keyboard, the composer down there with it,
+and Safari scrolled the document to drag the focused field into view - which
+slid the whole fixed overlay up and left a band of the job board showing above
+the keyboard.
+
+`viewport.js` measures `window.visualViewport` instead and pins the overlay to
+whatever is visible, so the composer sits on top of the keyboard. Two things back
+that up. The document scroll is locked for as long as a chat is open, by pinning
+the body rather than setting `overflow: hidden`: hidden stops the reader
+scrolling but leaves a scroll container the browser is still free to move, and
+the chase-the-focused-field scroll is that kind. And a chat-coloured backstop
+sits behind the overlay, because the overlay is only as tall as the visible area
+and the keyboard takes a moment to slide in; without it those pixels are the job
+board. Closing the chat hands the cover site back the scroll position it had.
+
+**The field is 16px.** Safari zooms the page when it focuses anything smaller and
+does not zoom back out on blur, so one tap on the old 15px field left the chat
+permanently wide, side-scrolling, and fixable only by pinching. The row was
+re-measured at 320px with the bigger font: the field still gets about 150px.
+
+**Send does not take focus.** The keyboard is up exactly as long as the field
+holds focus, so `mousedown` is cancelled on the send button. The tap still
+submits, focus never moves, and you can send one message after another without
+tapping back into the field. It matters twice over, because the button disables
+itself the moment the draft clears and focus on a disabling button falls to
+`<body>`. The on-screen Enter key is covered too: both submit handlers refocus
+the field.
+
+The passcode card gets the same geometry, so it centres in the space above the
+keyboard instead of hiding behind it.
+
 ## Attachments (images & gifs)
 
 Both guest and admin can attach images with the **photo** button in the composer.
@@ -336,9 +372,13 @@ What the server can't check is layout, so the UI side is verified in a browser a
 320px and 390px portrait: the composer fits with nothing clipped, a reply
 round-trips with its quote, tapping a quote jumps and flashes, a photo opens full
 screen with curated off, and copy works on a non-secure origin (the
-`execCommand` path, which is the one the Pi actually uses). This repo has no UI
-harness to keep, so the walkthrough lives as a skipped test in `server/test.js`,
-next to everything else that gets checked.
+`execCommand` path, which is the one the Pi actually uses). The keyboard
+behaviour is checked the same way, by shrinking `visualViewport` the way iOS does
+and firing its `resize`: the chat ends where the keyboard starts, the send button
+is above it, nothing but chat colour is behind it, the field keeps focus through a
+send, every field is at least 16px, and the document underneath cannot scroll.
+This repo has no UI harness to keep, so the walkthrough lives as a skipped test in
+`server/test.js`, next to everything else that gets checked.
 
 ## Deploy on the Pi (and the one real security control)
 
@@ -448,7 +488,7 @@ colour or person, 404s any key that isn't one of the two, and is rate limited to
 30 writes a minute. There is no path from it to a thread, a transcript, a token,
 or a nickname - `lamps.js` shares no state with the chat at all.
 
-## Secrecy model — be clear-eyed
+## Secrecy model - be clear-eyed
 
 Everything except the tunnel is **deniability, not security**: 3-click trigger,
 no URL change, date-formula passcode, wrong-code-looks-like-404, chat endpoints
