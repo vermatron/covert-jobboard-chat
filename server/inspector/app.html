@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inspector (read only)</title>
+<style>
+/* Self-contained by design: no CDN, no webfont, no external request. The app
+   this inspects deliberately never phones home, and a tool for reading its
+   archive should not be the thing that does. */
+:root{
+  color-scheme:dark;
+  --bg:#0b0d10; --panel:#101317; --panel2:#151921; --line:#222831;
+  --fg:#e6e8eb; --dim:#8b939c; --dimmer:#5f6873;
+  --accent:#3d8b6d; --accent-soft:#1d3b31;
+  --guest:#1b2430; --admin:#1f3329; --warn:#e0a24a; --bad:#e0777b;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:13px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  display:flex;flex-direction:column;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+a{color:var(--accent)}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
+
+/* ---- top bar ---- */
+header{display:flex;align-items:center;gap:10px;padding:8px 12px;
+  border-bottom:1px solid var(--line);background:var(--panel);flex:none}
+.brand{font-weight:600}
+.pill{font-size:10px;letter-spacing:.06em;text-transform:uppercase;
+  padding:2px 7px;border-radius:99px;border:1px solid var(--accent);
+  color:#8fd3b4;background:var(--accent-soft)}
+.tabs{display:flex;gap:2px;margin-left:8px}
+.tabs button{padding:4px 11px;border-radius:6px;color:var(--dim)}
+.tabs button:hover{color:var(--fg);background:var(--panel2)}
+.tabs button.on{color:var(--fg);background:var(--panel2);box-shadow:inset 0 -2px 0 var(--accent)}
+.spacer{flex:1}
+.stats{display:flex;gap:12px;color:var(--dim);font-size:11px}
+.stats b{color:var(--fg);font-weight:600}
+.ghost{padding:4px 9px;border-radius:6px;border:1px solid var(--line);color:var(--dim);font-size:11px}
+.ghost:hover{color:var(--fg);border-color:var(--dimmer)}
+
+/* ---- panes ---- */
+main{flex:1;min-height:0;display:none}
+main.on{display:flex}
+aside{width:252px;flex:none;border-right:1px solid var(--line);
+  background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.search{padding:8px;border-bottom:1px solid var(--line);flex:none}
+.search input{width:100%;padding:6px 9px;border:1px solid var(--line);border-radius:6px;
+  background:var(--bg);color:inherit;font:inherit}
+.search input:focus{outline:none;border-color:var(--accent)}
+.scroll{overflow:auto;min-height:0;flex:1;scrollbar-width:thin}
+.content{flex:1;min-width:0;display:flex;flex-direction:column;min-height:0}
+
+/* ---- people list ---- */
+.person{display:block;width:100%;text-align:left;padding:8px 11px;
+  border-bottom:1px solid var(--line)}
+.person:hover{background:var(--panel2)}
+.person.on{background:var(--panel2);box-shadow:inset 2px 0 0 var(--accent)}
+.person .nm{font-weight:600}
+.person .sub{color:var(--dim);font-size:11px;display:flex;gap:7px;flex-wrap:wrap}
+.tag{font-size:10px;padding:1px 5px;border-radius:4px;background:var(--panel2);
+  border:1px solid var(--line);color:var(--dim)}
+.tag.arch{border-color:#4a3a22;color:var(--warn)}
+.tag.cur{border-color:var(--accent);color:#8fd3b4}
+.tag.gone{border-color:#4a2a2c;color:var(--bad)}
+
+/* ---- timeline ---- */
+.phead{padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel);flex:none}
+.phead h2{margin:0;font-size:14px;display:flex;align-items:center;gap:8px}
+.phead .meta{color:var(--dim);font-size:11px;margin-top:2px}
+.sesslist{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.sesschip{font-size:10px;padding:2px 6px;border-radius:5px;border:1px solid var(--line);
+  color:var(--dim);background:var(--bg)}
+.sesschip.arch{border-color:#4a3a22}
+.tl{padding:14px 18px 40px;max-width:820px}
+.div{display:flex;align-items:center;gap:9px;margin:18px 0 10px;color:var(--dimmer);font-size:10px;
+  letter-spacing:.06em;text-transform:uppercase}
+.div::before,.div::after{content:"";height:1px;background:var(--line);flex:1}
+.sdiv{margin:22px 0 12px;padding:6px 10px;border:1px dashed var(--line);border-radius:7px;
+  color:var(--dim);font-size:11px;display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.msg{display:flex;margin:5px 0}
+.msg.admin{justify-content:flex-end}
+.bub{max-width:min(68%,560px);padding:6px 10px;border-radius:9px;background:var(--guest);
+  border:1px solid var(--line)}
+.msg.admin .bub{background:var(--admin)}
+.who{font-size:10px;color:var(--dim);display:flex;gap:7px;margin-bottom:2px}
+.txt{white-space:pre-wrap;overflow-wrap:anywhere}
+.atts{display:flex;gap:6px;flex-wrap:wrap;margin-top:5px}
+.att{position:relative;display:block;border:1px solid var(--line);border-radius:6px;
+  overflow:hidden;background:var(--bg);line-height:0}
+.att img{max-width:190px;max-height:190px;display:block}
+.att.rm img{filter:grayscale(1) brightness(.42)}
+.att .rmlbl{position:absolute;inset:auto 0 0 0;background:#000a;color:var(--bad);
+  font-size:10px;text-align:center;padding:2px;line-height:1.4}
+.rx{display:flex;gap:6px;margin-top:4px;font-size:11px;color:var(--dim)}
+
+/* ---- image gallery ---- */
+.filters{display:flex;gap:7px;align-items:center;padding:8px 12px;flex:none;
+  border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+.filters input[type=search]{padding:6px 9px;border:1px solid var(--line);border-radius:6px;
+  background:var(--bg);color:inherit;font:inherit;width:220px}
+.filters input:focus{outline:none;border-color:var(--accent)}
+.chk{display:flex;align-items:center;gap:5px;color:var(--dim);font-size:11px;cursor:pointer}
+.grid{display:grid;gap:9px;padding:12px;
+  grid-template-columns:repeat(auto-fill,minmax(148px,1fr))}
+.cell{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--panel);
+  text-align:left;display:flex;flex-direction:column}
+.cell:hover{border-color:var(--dimmer)}
+.cell.on{border-color:var(--accent)}
+.thumb{height:118px;display:grid;place-items:center;background:#07090b;overflow:hidden}
+.thumb img{max-width:100%;max-height:100%;object-fit:contain}
+.cell.rm .thumb img{filter:grayscale(1) brightness(.42)}
+.cfoot{padding:5px 7px;display:flex;gap:5px;flex-wrap:wrap;align-items:center;
+  font-size:10px;color:var(--dim);border-top:1px solid var(--line)}
+.empty{padding:40px;color:var(--dim);text-align:center}
+
+/* ---- detail drawer ---- */
+.drawer{width:340px;flex:none;border-left:1px solid var(--line);background:var(--panel);
+  display:flex;flex-direction:column;min-height:0}
+.dhead{padding:9px 12px;border-bottom:1px solid var(--line);display:flex;gap:8px;
+  align-items:center;flex:none}
+.dhead h3{margin:0;font-size:12px;flex:1}
+.dbody{padding:12px;overflow:auto;min-height:0}
+.dbody img.full{width:100%;border:1px solid var(--line);border-radius:7px;background:#07090b}
+dl{margin:12px 0 0;display:grid;grid-template-columns:auto 1fr;gap:3px 10px;font-size:11px}
+dt{color:var(--dim)}
+dd{margin:0;overflow-wrap:anywhere}
+.uses{margin-top:14px}
+.uses h4{margin:0 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+.use{border:1px solid var(--line);border-radius:7px;padding:7px 9px;margin-bottom:6px;
+  font-size:11px;background:var(--bg)}
+.use .l1{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.use .l2{color:var(--dim);margin-top:2px;overflow-wrap:anywhere}
+
+/* ---- gif table ---- */
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{text-align:left;color:var(--dim);font-weight:500;font-size:10px;text-transform:uppercase;
+  letter-spacing:.06em;padding:7px 10px;border-bottom:1px solid var(--line);
+  position:sticky;top:0;background:var(--panel)}
+td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+td img{height:44px;max-width:80px;object-fit:contain;display:block;background:#07090b;
+  border:1px solid var(--line);border-radius:5px}
+</style>
+</head>
+<body>
+
+<header>
+  <span class="brand">Inspector</span>
+  <span class="pill">read only</span>
+  <nav class="tabs">
+    <button data-tab="chats" class="on">Chats</button>
+    <button data-tab="images">Images</button>
+    <button data-tab="gifs">Gifs</button>
+  </nav>
+  <span class="spacer"></span>
+  <span class="stats" id="stats"></span>
+  <button class="ghost" id="reload">Reload</button>
+  <a class="ghost" href="/logout" style="text-decoration:none">Log out</a>
+</header>
+
+<!-- Chats -->
+<main id="tab-chats" class="on">
+  <aside>
+    <div class="search"><input id="pfilter" type="search" placeholder="Filter people…"></div>
+    <div class="scroll" id="people"></div>
+  </aside>
+  <section class="content">
+    <div id="phead"></div>
+    <div class="scroll"><div class="tl" id="timeline"><p class="empty">Pick someone on the left.</p></div></div>
+  </section>
+</main>
+
+<!-- Images -->
+<main id="tab-images">
+  <section class="content">
+    <div class="filters">
+      <input id="ifilter" type="search" placeholder="Filter by name, person, or id…">
+      <label class="chk"><input type="checkbox" id="orphans"> unreferenced only</label>
+      <label class="chk"><input type="checkbox" id="removed"> removed everywhere only</label>
+      <label class="chk"><input type="checkbox" id="incat"> in gif catalogue only</label>
+      <span class="spacer"></span>
+      <span class="stats" id="icount"></span>
+    </div>
+    <div class="scroll"><div class="grid" id="grid"></div></div>
+  </section>
+  <aside class="drawer" id="drawer" style="display:none">
+    <div class="dhead"><h3 id="dtitle"></h3><button class="ghost" id="dclose">Close</button></div>
+    <div class="dbody" id="dbody"></div>
+  </aside>
+</main>
+
+<!-- Gifs -->
+<main id="tab-gifs">
+  <section class="content">
+    <div class="scroll"><table id="giftable"></table></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id)
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const when = (ts) => ts ? new Date(ts).toLocaleString() : '-'
+const day = (ts) => new Date(ts).toLocaleDateString(undefined,
+  { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' })
+const kb = (n) => n < 1024 ? n + ' B'
+  : n < 1024 * 1024 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'
+const short = (id) => String(id || '').slice(0, 8)
+const blobUrl = (id) => '/api/blob/' + encodeURIComponent(id)
+
+let snap = null
+let selected = null   // guest key
+let openBlob = null
+
+// ---- shell -----------------------------------------------------------------
+for (const b of document.querySelectorAll('.tabs button')) {
+  b.onclick = () => {
+    for (const x of document.querySelectorAll('.tabs button')) x.classList.toggle('on', x === b)
+    for (const m of document.querySelectorAll('main')) m.classList.toggle('on', m.id === 'tab-' + b.dataset.tab)
+  }
+}
+$('reload').onclick = () => load()
+$('pfilter').oninput = renderPeople
+for (const id of ['ifilter', 'orphans', 'removed', 'incat']) $(id).oninput = renderImages
+$('dclose').onclick = () => { openBlob = null; renderDrawer(); renderImages() }
+addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && openBlob) { openBlob = null; renderDrawer(); renderImages() }
+})
+
+async function load() {
+  const r = await fetch('/api/snapshot')
+  if (r.status === 401) return location.reload() // session expired -> login page
+  snap = await r.json()
+  const t = snap.totals
+  $('stats').innerHTML = `
+    <span><b>${t.people}</b> people</span>
+    <span><b>${t.sessions}</b> sessions <span style="color:var(--warn)">${t.archivedSessions} arch</span></span>
+    <span><b>${t.messages}</b> messages</span>
+    <span><b>${t.images}</b> images ${kb(t.bytes)}</span>`
+  renderPeople(); renderImages(); renderGifs()
+  if (selected) openPerson(selected)
+}
+
+// ---- chats -----------------------------------------------------------------
+function renderPeople() {
+  const q = $('pfilter').value.trim().toLowerCase()
+  const rows = snap.people.filter((p) =>
+    !q || p.guest.includes(q) || (p.nickname || '').toLowerCase().includes(q))
+  $('people').innerHTML = rows.length ? rows.map((p) => `
+    <button class="person ${p.guest === selected ? 'on' : ''}" data-guest="${esc(p.guest)}">
+      <div class="nm">${esc(p.nickname)}</div>
+      <div class="sub">
+        <span>${p.messageCount} msg</span>
+        <span>${p.sessionCount} sess</span>
+        ${p.archivedCount ? `<span class="tag arch">${p.archivedCount} archived</span>` : ''}
+        ${p.attachmentCount ? `<span>${p.attachmentCount} 🖼</span>` : ''}
+      </div>
+      <div class="sub"><span>${esc(when(p.lastAt))}</span></div>
+    </button>`).join('') : '<p class="empty">No match.</p>'
+  for (const b of $('people').querySelectorAll('.person')) {
+    b.onclick = () => openPerson(b.dataset.guest)
+  }
+}
+
+async function openPerson(guest) {
+  selected = guest
+  renderPeople()
+  const r = await fetch('/api/person?guest=' + encodeURIComponent(guest))
+  if (r.status === 401) return location.reload()
+  if (!r.ok) { $('timeline').innerHTML = '<p class="empty">Gone.</p>'; return }
+  const p = await r.json()
+
+  $('phead').innerHTML = `<div class="phead">
+    <h2>${esc(p.nickname)} <span class="tag mono">${esc(p.guest)}</span></h2>
+    <div class="meta">${p.messageCount} messages across ${p.sessionCount} session(s)
+      · ${p.attachmentCount} attachment(s)
+      · first ${esc(when(p.firstAt))} · last ${esc(when(p.lastAt))}</div>
+    <div class="sesslist">${p.sessions.map((s) => `
+      <span class="sesschip ${s.archived ? 'arch' : ''}">
+        <span class="mono">${esc(short(s.sessionId))}</span>
+        · ${s.messageCount} msg · ${esc(when(s.createdAt))}
+        ${s.archived ? ' · <span style="color:var(--warn)">archived</span>' : ''}
+        ${s.curatedActive ? ' · <span style="color:#8fd3b4">curated</span>' : ''}
+      </span>`).join('')}</div>
+  </div>`
+
+  // One stream ordered by timestamp, with a boundary wherever the thread
+  // changed, and that's the whole point of clubbing a person's chats together.
+  if (!p.timeline.length) {
+    $('timeline').innerHTML = '<p class="empty">No messages in any session.</p>'
+    return
+  }
+  let lastDay = null, lastSession = null
+  const out = []
+  for (const m of p.timeline) {
+    const d = day(m.ts)
+    if (d !== lastDay) { out.push(`<div class="div">${esc(d)}</div>`); lastDay = d }
+    if (m.sessionId !== lastSession) {
+      const s = p.sessions.find((x) => x.sessionId === m.sessionId)
+      out.push(`<div class="sdiv">
+        <span>session</span><span class="mono">${esc(short(m.sessionId))}</span>
+        <span>started ${esc(when(s?.createdAt))}</span>
+        ${m.sessionArchived ? '<span class="tag arch">archived</span>' : '<span class="tag">active</span>'}
+      </div>`)
+      lastSession = m.sessionId
+    }
+    out.push(message(m))
+  }
+  $('timeline').innerHTML = out.join('')
+}
+
+function message(m) {
+  const atts = (m.attachments || []).map((a) => {
+    // A ref with no blobId can't resolve to bytes. Show the name rather than a
+    // broken image icon - the ref itself is still evidence of what was sent.
+    if (!a.blobId) return `<span class="att" style="padding:4px 8px;line-height:1.5">
+      ${esc(a.name || 'attachment')} <span class="tag gone">no bytes</span></span>`
+    return `
+    <a class="att ${a.archived ? 'rm' : ''}" href="${blobUrl(a.blobId)}" target="_blank"
+       title="${esc(a.name || '')} · ${esc(a.blobId)}">
+      <img src="${blobUrl(a.blobId)}" alt="${esc(a.name || 'image')}" loading="lazy">
+      ${a.archived ? '<span class="rmlbl">removed</span>' : ''}
+    </a>`
+  }).join('')
+  const rx = Object.entries(m.reactions || {})
+  return `<div class="msg ${m.from === 'admin' ? 'admin' : 'guest'}">
+    <div class="bub">
+      <div class="who"><b>${esc(m.from)}</b><span>${esc(new Date(m.ts).toLocaleTimeString())}</span></div>
+      ${m.text ? `<div class="txt">${esc(m.text)}</div>` : ''}
+      ${atts ? `<div class="atts">${atts}</div>` : ''}
+      ${rx.length ? `<div class="rx">${rx.map(([who, e]) => `<span>${esc(e)} ${esc(who)}</span>`).join('')}</div>` : ''}
+    </div></div>`
+}
+
+// ---- images ----------------------------------------------------------------
+function visibleImages() {
+  const q = $('ifilter').value.trim().toLowerCase()
+  return snap.images.filter((i) => {
+    if ($('orphans').checked && (i.usages.length || i.catalogue)) return false
+    if ($('removed').checked && !i.allArchived) return false
+    if ($('incat').checked && !i.catalogue) return false
+    if (!q) return true
+    return i.blobId.includes(q)
+      || i.guests.some((g) => g.includes(q))
+      || i.usages.some((u) => (u.name || '').toLowerCase().includes(q))
+      || (i.catalogue?.set || '').includes(q)
+  })
+}
+
+function renderImages() {
+  const rows = visibleImages()
+  $('icount').innerHTML = `<span><b>${rows.length}</b> of ${snap.images.length} shown`
+    + ` · <b>${snap.totals.orphanImages}</b> unreferenced</span>`
+  $('grid').innerHTML = rows.length ? rows.map((i) => {
+    const orphan = !i.usages.length && !i.catalogue
+    return `<button class="cell ${i.allArchived ? 'rm' : ''} ${i.blobId === openBlob ? 'on' : ''}"
+        data-blob="${esc(i.blobId)}">
+      <span class="thumb"><img src="${blobUrl(i.blobId)}" alt="" loading="lazy"></span>
+      <span class="cfoot">
+        <span>${esc(i.ext)}</span><span>${kb(i.size)}</span>
+        ${i.sendCount ? `<span class="tag">${i.sendCount}×</span>` : ''}
+        ${i.guests.length ? `<span class="tag">${esc(i.guests.join(', '))}</span>` : ''}
+        ${i.catalogue ? `<span class="tag ${i.catalogue.set === 'curated' ? 'cur' : ''}">${esc(i.catalogue.set)}${i.catalogue.retired ? ' · retired' : ''}</span>` : ''}
+        ${i.allArchived ? '<span class="tag gone">removed</span>' : ''}
+        ${orphan ? '<span class="tag arch">unreferenced</span>' : ''}
+      </span></button>`
+  }).join('') : '<p class="empty">No images match.</p>'
+  for (const c of $('grid').querySelectorAll('.cell')) {
+    c.onclick = () => { openBlob = c.dataset.blob; renderDrawer(); renderImages() }
+  }
+}
+
+function renderDrawer() {
+  const d = $('drawer')
+  const i = snap.images.find((x) => x.blobId === openBlob)
+  if (!i) { d.style.display = 'none'; return }
+  d.style.display = 'flex'
+  $('dtitle').innerHTML = `<span class="mono">${esc(short(i.blobId))}…</span>`
+  $('dbody').innerHTML = `
+    <a href="${blobUrl(i.blobId)}" target="_blank">
+      <img class="full" src="${blobUrl(i.blobId)}" alt=""></a>
+    <dl>
+      <dt>blobId</dt><dd class="mono">${esc(i.blobId)}</dd>
+      <dt>type</dt><dd>${esc(i.mime)}</dd>
+      <dt>size</dt><dd>${kb(i.size)}</dd>
+      <dt>sends</dt><dd>${i.sendCount}${i.allArchived ? ' <span class="tag gone">all removed</span>' : ''}</dd>
+      <dt>people</dt><dd>${i.guests.length ? esc(i.guests.join(', ')) : '-'}</dd>
+      <dt>first sent</dt><dd>${esc(when(i.firstAt))}</dd>
+      <dt>last sent</dt><dd>${esc(when(i.lastAt))}</dd>
+      ${i.catalogue ? `
+        <dt>gif set</dt><dd>${esc(i.catalogue.set)}${i.catalogue.retired ? ' <span class="tag arch">retired</span>' : ''}</dd>
+        <dt>added by</dt><dd>${esc(i.catalogue.by || '-')} · ${esc(when(i.catalogue.ts))}</dd>
+        <dt>gifId</dt><dd class="mono">${esc(i.catalogue.gifId)}</dd>` : ''}
+    </dl>
+    <div class="uses"><h4>Used in (${i.usages.length})</h4>
+      ${i.usages.length ? i.usages.map((u) => `
+        <div class="use">
+          <div class="l1">
+            <b>${esc(u.nickname || u.guest || '?')}</b>
+            <span class="tag">${esc(u.from)}</span>
+            <span>${esc(when(u.ts))}</span>
+            ${u.archived ? '<span class="tag gone">removed</span>' : ''}
+            ${u.sessionArchived ? '<span class="tag arch">archived thread</span>' : ''}
+          </div>
+          <div class="l2">${esc(u.name || 'unnamed')}
+            · session <span class="mono">${esc(short(u.sessionId))}</span>
+            ${u.text ? `<br>“${esc(u.text.slice(0, 140))}”` : ''}</div>
+        </div>`).join('')
+        : '<p style="color:var(--dim)">Nothing references these bytes. They survive because nothing here ever deletes.</p>'}
+    </div>`
+}
+
+// ---- gifs ------------------------------------------------------------------
+function renderGifs() {
+  if (!snap.gifs.length) {
+    $('giftable').innerHTML = '<tr><td class="empty">Catalogue is empty.</td></tr>'
+    return
+  }
+  $('giftable').innerHTML = `
+    <thead><tr><th></th><th>Set</th><th>Name</th><th>Added by</th><th>Added</th>
+      <th>Size</th><th>gifId</th></tr></thead>
+    <tbody>${snap.gifs.map((g) => `
+      <tr>
+        <td><a href="${blobUrl(g.blobId)}" target="_blank">
+          <img src="${blobUrl(g.blobId)}" alt="" loading="lazy"></a></td>
+        <td><span class="tag ${g.set === 'curated' ? 'cur' : ''}">${esc(g.set)}</span>
+          ${g.retired ? '<span class="tag arch">retired</span>' : ''}</td>
+        <td>${esc(g.name || '-')}</td>
+        <td>${esc(g.by || '-')}</td>
+        <td>${esc(when(g.ts))}</td>
+        <td>${g.size ? kb(g.size) : '-'}</td>
+        <td class="mono">${esc(short(g.gifId))}…</td>
+      </tr>`).join('')}</tbody>`
+}
+
+load()
+</script>
+</body>
+</html>

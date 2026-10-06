@@ -9,6 +9,7 @@ Pi with the port exposed to friends. Implements OpenSpec change
 ```
 secret-keeper-ui/   React/Vite job board + hidden chat state machine
 server/             Node service: static serve + WebSocket hub + auth + file store
+server/inspector/   Internal read-only archive viewer (separate service, started by hand)
 secret-keeper-api/  RETIRED (old Kotlin API, kept for reference)
 ```
 
@@ -353,13 +354,166 @@ A reaction is deliberately **not** a message. It doesn't advance the 60-minute
 session clock and doesn't flip the green icons, so a stale thread can't be kept
 alive, or a signal raised, by tapping an emoji.
 
+## Inspector (internal, read-only)
+
+A second service that shows you **everything on disk** in a browser: every chat
+including archived ones, every image, and the whole gif catalogue. It exists
+because this app archives rather than deletes, so all of that is retained and
+almost none of it was readable - `npm run chats show <sessionId>` needs a UUID
+you have to find first and prints text with no pictures.
+
+It is **not part of the app**. Separate process, separate port, started by hand.
+It binds loopback by default and can be opened to your LAN, never to the
+internet. The cover site does not link to it and the chat server does not know it
+exists. Start it when you want to look at the archive, stop it when you're done.
+
+```bash
+cd server
+ADMIN_PASSWORD='your-secret' npm run inspect     # http://127.0.0.1:8081
+```
+
+Config: `INSPECTOR_PORT` (default 8081), `INSPECTOR_HOST` (default `127.0.0.1`,
+see below), `DATA_DIR` (must point at the live data directory - it will **not**
+create one, and exits if `sessions.json` isn't there). Login is the same
+`ADMIN_PASSWORD` as the admin inbox.
+
+Running it from a different checkout than the live server? Point it at the real
+directory:
+
+```bash
+DATA_DIR=/path/to/live/server/data ADMIN_PASSWORD='your-secret' npm run inspect
+```
+
+**It cannot write.** Not by policy - `server/inspector/readonly.js` subclasses
+`FileStore`, `BlobStore`, and `GifCatalogue` and replaces each one's write
+chokepoint with a throw, so `archive()`, `append()`, a reaction, a seen marker,
+or a blob write all raise instead of touching your data. Reading a thread here
+does not mark it seen and does not disturb the cover-site signals. The test that
+guarantees this hashes every file in the data directory before and after using
+every endpoint and asserts it is byte-identical.
+
+What it shows that the app hides:
+
+- **Chats grouped by person, not by session**: a nickname keeps one live thread,
+  so someone you've talked to ten times is ten sessions with nine archived. Here
+  they're one row, and their messages from every session are merged into one
+  timeline ordered by timestamp, with a marker at each thread boundary.
+- **Archived threads and archived attachments**, shown and labelled rather than
+  hidden. A deleted image still renders, greyed, marked "removed".
+- **Every blob, with provenance**: who sent it, when, in which thread, whether
+  that send was deleted, and whether it's in the gif catalogue. Because blobs are
+  content-addressed, one file can back many sends across many threads - this is
+  the only place that's visible.
+- **Unreferenced bytes**: blobs nothing points at any more. Nothing here ever
+  unlinks, so they accumulate; this is what a future `prune-archived` would need
+  to read before deleting anything.
+- **Retired catalogue gifs**, which the picker will never offer you again.
+
+It picks up writes from the running server without a restart, unlike
+`npm run chats restore`.
+
+It has **no** restore, un-archive, or delete - that stays in `npm run chats` -
+and no link from the cover site. One password here opens every conversation ever
+held, including ones both sides think are gone, which is why it reaches no
+further than your own network and stays off unless you start it.
+
+### Seeing it from your phone or laptop: `<pi-ip>:8081`
+
+Set `INSPECTOR_HOST` and it works like any dev server on your wifi: type the
+Pi's IP and the port into any browser in the house.
+
+```bash
+INSPECTOR_HOST=0.0.0.0 ADMIN_PASSWORD='your-secret' npm run inspect
+```
+
+It prints the addresses it can be reached on, so you don't have to look them up:
+
+```
+inspector (read-only) on http://0.0.0.0:8081
+  reachable on this network at http://192.168.1.39:8081
+  open to the local network: anyone on this wifi can reach the
+  login page, and traffic is plain HTTP. Do not forward this port.
+```
+
+Binding your exact LAN address (`INSPECTOR_HOST=192.168.1.39`) is tighter than
+`0.0.0.0`, because it listens on that one interface instead of every present and
+future one. The cost is that `127.0.0.1` on the Pi itself stops working, and the
+address changes if DHCP moves it.
+
+Opening the bind removes the control that was keeping this off the network, so
+three others take over:
+
+- **A private caller is required.** Every request's source address must be
+  RFC1918, link-local, or v6 unique-local; anything else gets 403 and a logged
+  line. The check reads the socket, never `X-Forwarded-For`, so it cannot be
+  faked with a header. A forwarded port or a misaimed tunnel therefore still
+  cannot hand the archive to someone off your LAN.
+- **The dev-default password is refused.** `INSPECTOR_HOST` with `ADMIN_PASSWORD`
+  unset exits 1 instead of putting every conversation on the wifi behind a
+  password that is published in this repo.
+- **Loopback is still the default.** You have to ask for the open bind on the
+  command line that starts it, every time.
+
+What this does not give you is confidentiality on the wire. It is plain HTTP, so
+anyone who can read your wifi traffic can read the archive as you browse it. That
+is the same posture as the chat itself on the LAN. If that matters, use the SSH
+forward below instead.
+
+### Running it on the Pi
+
+No build and no `npm install`. Its whole dependency closure is Node built-ins:
+nothing pushes, so `ws` is never imported, and it serves its own HTML, so there
+is no `dist/` to produce. A bare checkout of `server/` runs it.
+
+Leave the running server's checkout alone and use a second worktree pointed at
+the live data directory:
+
+```bash
+ssh pi@raspberrypi.local
+cd ~/covert-jobboard-chat && git fetch origin
+git worktree add ../inspector internal-inspector    # one-time
+cd ../inspector/server
+DATA_DIR=~/covert-jobboard-chat/server/data \
+  INSPECTOR_HOST=0.0.0.0 ADMIN_PASSWORD='your-secret' npm run inspect
+```
+
+Then open `http://<pi-ip>:8081` from any device on the wifi. Ctrl-C when you're
+done. Once this branch is on `main` the worktree is unnecessary: `git pull` in the
+server checkout and `npm run inspect` picks up the default `DATA_DIR`.
+
+Two things to get right. Run it as the **same user that owns `server/data`**, or
+it cannot read the transcripts. And use the **same `ADMIN_PASSWORD` the server
+runs with** - if that lives in a systemd unit or a pm2 ecosystem file, read it
+from there rather than retyping it from memory, because a mismatch just looks
+like a wrong password.
+
+Do not put it in pm2 or a systemd unit. Being off unless deliberately started is
+part of what makes it safe to have.
+
+Prefer not to put it on the wifi at all? Drop `INSPECTOR_HOST` and forward the
+port over SSH instead, which also encrypts it:
+
+```bash
+ssh -L 8081:127.0.0.1:8081 pi@raspberrypi.local     # keep this session open
+```
+
+Then the URL is `http://127.0.0.1:8081` on your own machine. This is the only
+option that works from outside the house, and it needs no open port either way.
+
+**Never forward port 8081 on the router**, and never put it behind the Cloudflare
+Tunnel that fronts the chat. The chat is exposed on purpose and holds one
+conversation; this port reaches every conversation the Pi has ever stored. The
+private-caller check would refuse an internet client anyway, but do not make it
+the only thing standing there.
+
 ## Tests
 
 ```bash
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
                         # 60-min window, blob guard + dedup, attachment/reaction
                         # tombstone fold, gif catalogue fold, curated scoping,
-                        # reply quote snapshots
+                        # reply quote snapshots,
+                        # inspector grouping + read-only guarantee
 ```
 
 The curated scoping and reply tests drive the real server over real WebSockets,
@@ -379,6 +533,12 @@ is above it, nothing but chat colour is behind it, the field keeps focus through
 send, every field is at least 16px, and the document underneath cannot scroll.
 This repo has no UI harness to keep, so the walkthrough lives as a skipped test in
 `server/test.js`, next to everything else that gets checked.
+
+The inspector tests (`server/inspector/inspector.test.js`) spawn the real
+inspector process against a seeded data directory and drive it over HTTP. The
+load-bearing one hashes every file before and after using every endpoint and
+asserts the directory is byte-identical, so "read-only" is checked by observation
+rather than by reading the code.
 
 ## Deploy on the Pi (and the one real security control)
 
