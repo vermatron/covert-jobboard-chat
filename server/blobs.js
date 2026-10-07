@@ -13,10 +13,30 @@
 // anywhere (any session's JSONL, any catalogue entry) before unlinking: one
 // blob can now back many sends, in many threads, so "this send was archived"
 // no longer implies "these bytes are unreferenced".
+//
+// Thumbnails. A bubble draws a photo at most 240 CSS px tall and a picker tile
+// at about 100, but used to pull the full original for both - a 3 MB phone
+// photo or a 5 MB gif per tile, over a Pi's home upload. So every blob also
+// gets two webp renditions under blobs/thumbs/:
+//
+//   <blobId>.sm.webp   200px longest side - the gif picker grid
+//   <blobId>.md.webp   480px longest side - a chat bubble
+//   <blobId>.json      { w, h } of the ORIGINAL, as displayed (EXIF-rotated)
+//
+// Gifs become ANIMATED webp, so a thumbnail still moves; it is just a fraction
+// of the bytes. The original stays the source of truth and is what the
+// full-screen viewer opens. Thumbnails are derived data: deleting the whole
+// thumbs/ folder loses nothing, `npm run thumbs` rebuilds it, and until a
+// rendition exists every caller simply gets the original.
+//
+// The { w, h } sidecar is what lets a bubble reserve its box before the bytes
+// arrive, so a lazily loaded image does not shove the thread around as it
+// lands. It is written LAST, so its presence means both renditions are done.
 
-import { createWriteStream, promises as fs } from 'node:fs'
+import { createWriteStream, readFileSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import sharp from 'sharp'
 
 const MAX_BYTES = 10 * 1024 * 1024 // 10 MB
 const EXT = { // allowlist: MIME -> extension. Anything not here is rejected.
@@ -30,6 +50,17 @@ const EXT = { // allowlist: MIME -> extension. Anything not here is rejected.
 // or ".." - accepting the legacy form means no blob on disk needs migrating.
 const SHA256_RE = /^[0-9a-f]{64}$/
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const validId = (id) => typeof id === 'string' && (SHA256_RE.test(id) || UUID_RE.test(id))
+
+// Rendition name -> longest side in px. Anything not here is not a thumbnail
+// size, and the route falls back to the original for it.
+export const THUMB_SIZES = { sm: 200, md: 480 }
+const THUMB_QUALITY = 70
+// A dims miss is re-checked on disk at most this often, so a thumbnail written
+// by the backfill CLI (another process) is picked up without a restart, but a
+// thread full of not-yet-thumbnailed images does not stat the disk per row on
+// every history push.
+const DIMS_RECHECK_MS = 30_000
 
 export class TooLarge extends Error {}
 export class BadType extends Error {}
@@ -37,10 +68,30 @@ export class BadType extends Error {}
 export class BlobStore {
   constructor(dataDir) {
     this.dir = path.join(dataDir, 'blobs')
+    this.thumbDir = path.join(this.dir, 'thumbs')
+    this._dims = new Map()     // blobId -> { w, h }
+    this._dimsMiss = new Map() // blobId -> last time a disk lookup found nothing
+    this._failed = new Set()   // blobIds sharp could not decode; never retried this process
+    this._inflight = new Map() // blobId -> Promise, so one blob is never rendered twice at once
+    // One rendition job at a time. A Pi has four slow cores and an SD card; a
+    // burst of uploads (or the first picker open after a deploy) must queue,
+    // not fan out into a dozen concurrent animated-webp encodes.
+    this._thumbQueue = Promise.resolve()
   }
 
   async init() {
     await fs.mkdir(this.dir, { recursive: true })
+    // thumbs/ is made on the first successful render, not here, so a store
+    // that has never rendered anything looks exactly as it always did.
+    let names = []
+    try { names = await fs.readdir(this.thumbDir) } catch { /* none rendered yet */ }
+    for (const f of names) {
+      if (!f.endsWith('.json')) continue
+      try {
+        const d = JSON.parse(await fs.readFile(path.join(this.thumbDir, f), 'utf8'))
+        if (d && d.w > 0 && d.h > 0) this._dims.set(f.slice(0, -'.json'.length), { w: d.w, h: d.h })
+      } catch { /* unreadable sidecar: that blob just has no dims until re-rendered */ }
+    }
     return this
   }
 
@@ -115,6 +166,10 @@ export class BlobStore {
       await fs.rename(temp, file)
     }
 
+    // Fire and forget: the upload answers now, and the bubble shows the
+    // original until the renditions land. A no-op if they already exist.
+    this.queueThumbs(blobId)
+
     return {
       id: crypto.randomUUID(), // attachment ref id (per send, distinct from blobId)
       kind: 'image',
@@ -130,8 +185,7 @@ export class BlobStore {
   // id must be a content hash or a legacy UUID, so it can never contain a
   // slash or "..".
   async read(blobId) {
-    if (typeof blobId !== 'string') return null
-    if (!SHA256_RE.test(blobId) && !UUID_RE.test(blobId)) return null
+    if (!validId(blobId)) return null
     for (const [mime, ext] of Object.entries(EXT)) {
       const file = path.join(this.dir, `${blobId}.${ext}`)
       try {
@@ -140,6 +194,120 @@ export class BlobStore {
       } catch { /* try next ext */ }
     }
     return null
+  }
+
+  // A rendition if it exists yet: { file, mime, size } or null. A miss queues
+  // the work (once) so the next request can have it, and the caller serves the
+  // original meanwhile - nobody ever waits on an encode.
+  async thumb(blobId, size) {
+    if (!validId(blobId) || !Object.hasOwn(THUMB_SIZES, size)) return null
+    const file = path.join(this.thumbDir, `${blobId}.${size}.webp`)
+    try {
+      const stat = await fs.stat(file)
+      return { file, mime: 'image/webp', size: stat.size }
+    } catch {
+      this.queueThumbs(blobId)
+      return null
+    }
+  }
+
+  // { w, h } of the original as displayed, or null if not rendered yet. Sync,
+  // because it is called per attachment while building a history payload.
+  dims(blobId) {
+    if (!validId(blobId)) return null
+    const hit = this._dims.get(blobId)
+    if (hit) return hit
+    const last = this._dimsMiss.get(blobId)
+    if (last && Date.now() - last < DIMS_RECHECK_MS) return null
+    try {
+      const d = JSON.parse(readFileSync(path.join(this.thumbDir, `${blobId}.json`), 'utf8'))
+      if (d && d.w > 0 && d.h > 0) {
+        this._dims.set(blobId, { w: d.w, h: d.h })
+        this._dimsMiss.delete(blobId)
+        return this._dims.get(blobId)
+      }
+    } catch { /* not rendered yet */ }
+    this._dimsMiss.set(blobId, Date.now())
+    return null
+  }
+
+  // Queue both renditions for one blob. Resolves true once they exist, false
+  // if the blob is unknown or undecodable. Safe to call any number of times:
+  // in-flight work is shared, finished work is skipped, failed work is not
+  // retried within this process.
+  queueThumbs(blobId) {
+    if (!validId(blobId) || this._failed.has(blobId)) return Promise.resolve(false)
+    if (this._inflight.has(blobId)) return this._inflight.get(blobId)
+    const job = this._thumbQueue.then(() => this._renderThumbs(blobId))
+    this._thumbQueue = job.catch(() => {}) // one bad blob must not stall the queue
+    const p = job
+      .catch((e) => {
+        this._failed.add(blobId)
+        console.warn(`thumbnail failed for ${blobId}: ${e.message}`)
+        return false
+      })
+      .finally(() => this._inflight.delete(blobId))
+    this._inflight.set(blobId, p)
+    return p
+  }
+
+  async _renderThumbs(blobId) {
+    const found = await this.read(blobId)
+    if (!found) return false
+    const sidecar = path.join(this.thumbDir, `${blobId}.json`)
+    try {
+      await fs.stat(sidecar) // written last, so this means everything is done
+      return true
+    } catch { /* not done yet */ }
+
+    // A webp can be animated too, so only png/jpeg are opened single-frame.
+    const animated = found.mime === 'image/gif' || found.mime === 'image/webp'
+    const meta = await sharp(found.file, { animated }).metadata()
+    // pageHeight is one frame of an animation; height would be the whole strip.
+    let w = meta.width
+    let h = meta.pageHeight || meta.height
+    if (meta.orientation >= 5) [w, h] = [h, w] // EXIF 5-8 are the 90-degree turns
+    await fs.mkdir(this.thumbDir, { recursive: true })
+
+    for (const [size, px] of Object.entries(THUMB_SIZES)) {
+      const out = path.join(this.thumbDir, `${blobId}.${size}.webp`)
+      // Same temp-then-rename as write(): the route can stat a rendition at
+      // any moment and must never find a half-written one.
+      const temp = path.join(this.thumbDir, `.tmp-${crypto.randomUUID()}`)
+      try {
+        // rotate() with no angle applies the EXIF orientation, so a portrait
+        // phone photo is not drawn sideways, and webp output drops the EXIF
+        // block (camera, GPS) along the way. Animated frames carry no EXIF
+        // orientation, so they skip it.
+        let img = sharp(found.file, { animated })
+        if (!animated) img = img.rotate()
+        await img
+          .resize({ width: px, height: px, fit: 'inside', withoutEnlargement: true })
+          .webp({ quality: THUMB_QUALITY })
+          .toFile(temp)
+        await fs.rename(temp, out)
+      } catch (e) {
+        await fs.unlink(temp).catch(() => {})
+        throw e
+      }
+    }
+    await fs.writeFile(sidecar, JSON.stringify({ w, h }))
+    this._dims.set(blobId, { w, h })
+    this._dimsMiss.delete(blobId)
+    return true
+  }
+
+  // Every blobId on disk, for the backfill CLI. In-flight uploads (.tmp-) and
+  // the thumbs/ folder are not blobs.
+  async listIds() {
+    const ids = []
+    for (const f of await fs.readdir(this.dir)) {
+      const dot = f.lastIndexOf('.')
+      if (dot <= 0) continue
+      const id = f.slice(0, dot)
+      if (validId(id) && BlobStore.mimeForExt(f.slice(dot + 1))) ids.push(id)
+    }
+    return ids
   }
 }
 

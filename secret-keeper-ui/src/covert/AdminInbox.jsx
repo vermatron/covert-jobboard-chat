@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { Bars3Icon } from '@heroicons/react/24/outline'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile } from './attachments.jsx'
@@ -8,25 +8,25 @@ import { Composer } from './Composer.jsx'
 import { SessionHistory } from './SessionHistory.jsx'
 import { useChatViewport } from './viewport.js'
 import { useTripleTap } from './tripleTap.js'
+import { useThread, LoadEarlier } from './thread.jsx'
 import { dayLabel, fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
 export default function AdminInbox({ session, onLock }) {
   const [sessions, setSessions] = useState([])
   const [openId, setOpenId] = useState(null)
-  const [messages, setMessages] = useState([])
+  // The open thread, paged - see thread.jsx. Only ever one thread at a time.
+  const thread = useThread()
+  const { messages, onHistory, onOlder, onUpdate, onMessage, reset } = thread
   const [text, setText] = useState('')
   const openIdRef = useRef(null)
-  const endRef = useRef(null)
   const fileRef = useRef(null)
   const inputRef = useRef(null)
-  const flashTimer = useRef(null)
   const [showList, setShowList] = useState(true) // mobile: sidebar slide-over
   const [gifSets, setGifSets] = useState(null) // admin always gets both sets
   const [showGifs, setShowGifs] = useState(false)
   const [gifTab, setGifTab] = useState('general') // which shelf an upload files under
   const [replyTo, setReplyTo] = useState(null) // message being answered, local until sent
-  const [highlightId, setHighlightId] = useState(null) // flashed after a quote jump
   const [showHistory, setShowHistory] = useState(false) // this person's past threads
   const [history, setHistory] = useState(null) // {guest, rows} from the server; null = loading
   // An archived thread can be opened from the history panel, to be read. Every
@@ -49,25 +49,28 @@ export default function AdminInbox({ session, onLock }) {
       if (pendingOpen.current) {
         pendingOpen.current = false
         setOpenId(ev.sessionId); openIdRef.current = ev.sessionId
-        setMessages(ev.messages)
+        onHistory(ev)
         setOpenArchived(!!ev.archived)
       } else if (ev.sessionId === openIdRef.current) {
-        setMessages(ev.messages)
+        onHistory(ev)
         setOpenArchived(!!ev.archived)
       }
     } else if (ev.type === 'message' && ev.message.sessionId === openIdRef.current) {
-      setMessages((m) => [...m, ev.message])
+      onMessage(ev.message)
+    // Pages and in-place updates for a thread the admin has since left are
+    // stale by the time they land, so they are dropped rather than mixed in.
+    } else if (ev.type === 'older' && ev.sessionId === openIdRef.current) {
+      onOlder(ev)
+    } else if (ev.type === 'update' && ev.sessionId === openIdRef.current) {
+      onUpdate(ev)
     }
-  }, [])
+  }, [onHistory, onMessage, onOlder, onUpdate])
 
   const { send } = useChatSocket(session.token, onEvent)
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }) }, [messages])
-  useEffect(() => () => clearTimeout(flashTimer.current), []) // no stray flash after unmount
-
   function open(id, archived = false) {
     setOpenId(id); openIdRef.current = id
-    setMessages([])
+    reset()
     // Trusted only until the server's history payload lands, which carries the
     // authoritative flag. Set here so an archived thread never flashes a
     // composer it will refuse to use.
@@ -114,7 +117,7 @@ export default function AdminInbox({ session, onLock }) {
 
   function clearOpen() {
     setOpenId(null); openIdRef.current = null
-    setMessages([])
+    reset()
     setReplyTo(null)
     setOpenArchived(false)
   }
@@ -126,14 +129,9 @@ export default function AdminInbox({ session, onLock }) {
     send({ type: 'new', nickname })
   }
 
-  // Scroll, not a fetch and not a URL fragment: the open thread is already in
-  // the document and history must stay untouched.
-  function jumpTo(id) {
-    document.getElementById(`m-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    setHighlightId(id)
-    clearTimeout(flashTimer.current)
-    flashTimer.current = setTimeout(() => setHighlightId(null), 1400)
-  }
+  // The admin is the hub, so every older request names the open thread.
+  const requestOlder = (p) => send({ ...p, sessionId: openIdRef.current })
+  const jumpTo = (id) => thread.jumpTo(id, requestOlder)
 
   function startReply(m) {
     setReplyTo(m)
@@ -331,7 +329,8 @@ export default function AdminInbox({ session, onLock }) {
                   >·</span>
                 </div>
               </header>
-              <div className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
+              <div ref={thread.listRef} className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
+                {thread.hasMore && <LoadEarlier onClick={() => thread.loadEarlier(requestOlder)} />}
                 {messages.map((m) => (
                   <MessageBubble
                     key={m.id}
@@ -339,7 +338,7 @@ export default function AdminInbox({ session, onLock }) {
                     self="admin"
                     token={session.token}
                     peerName={openNick}
-                    highlighted={highlightId === m.id}
+                    highlighted={thread.highlightId === m.id}
                     // Read-only comes out of withholding the handlers: no reply
                     // control, no ⊕, no 🗑. Reactions already on the message still
                     // render, because they are history too.
@@ -349,7 +348,7 @@ export default function AdminInbox({ session, onLock }) {
                     onDeleteAttachment={openArchived ? undefined : deleteAttachment}
                   />
                 ))}
-                <div ref={endRef} />
+                <div ref={thread.endRef} />
               </div>
               {openArchived ? (
                 <p className="border-t border-chat-line bg-chat-panel px-4 py-3 text-center text-xs text-chat-muted">
