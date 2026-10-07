@@ -12,6 +12,7 @@
 //   unlockedFor(guest, except)  -> meta[]          restored threads the guest sees
 //   sessionSummary(sessionId)   -> Promise<row>    count, span, last-message label
 //   replySnapshot(ids, msgId)   -> Promise<quote>  quote, scoped to those sessions
+//   sessionContaining(ids, id)  -> Promise<id|null> which of those holds a message
 //   touch/createSession/...      session metadata helpers
 // }
 
@@ -62,6 +63,12 @@ const SUMMARY_EXCERPT_MAX = 90
 export function countsAsNew(m, ts) {
   return !!ts && (!m.restoredAt || ts > m.restoredAt)
 }
+
+// How much of a thread a client is handed at a time. WINDOW is both the opening
+// slice and each "load earlier" page; WINDOW_MAX bounds how far the opening slice
+// may stretch to reach the guest's first unread message.
+export const WINDOW = 40
+export const WINDOW_MAX = 200
 
 export class FileStore {
   constructor(dataDir) {
@@ -261,6 +268,67 @@ export class FileStore {
             archived.has(a.id) ? { ...a, archived: archived.get(a.id) } : a),
         }
       })
+  }
+
+  // The newest slice of a thread, for the payload a client opens with. A thread
+  // with a hundred photos in it used to arrive whole, and every bubble asked for
+  // its image at once; the window is what keeps opening a thread cheap however
+  // long it gets. Older pages come from getOlder() on request.
+  //
+  // `seenAt` (the guest's previous "last seen") stretches the window back to the
+  // first unread admin message, so the unread divider is always on the page the
+  // guest lands on - a divider that lives in a page they never loaded would say
+  // nothing. The stretch is capped so one very stale thread cannot undo the
+  // whole point.
+  async getWindow(sessionId, { seenAt } = {}) {
+    const all = await this.getSession(sessionId)
+    let start = Math.max(0, all.length - WINDOW)
+    if (seenAt != null) {
+      const firstUnread = all.findIndex((m) => m.from === 'admin' && m.ts > seenAt)
+      if (firstUnread >= 0 && firstUnread < start) {
+        start = Math.max(firstUnread, all.length - WINDOW_MAX)
+      }
+    }
+    return { messages: all.slice(start), hasMore: start > 0 }
+  }
+
+  // One page further back than `before`: the WINDOW messages preceding it, or,
+  // with `until`, everything from `until` up to (not including) `before` - which
+  // is how a quote tap reaches a message that is not loaded yet, in one round
+  // trip instead of paging blind. An unknown `before` is an empty page with
+  // nothing more behind it; an unknown or out-of-order `until` is an empty page
+  // that still reports honestly whether older messages exist.
+  async getOlder(sessionId, before, until) {
+    const all = await this.getSession(sessionId)
+    // No `before` means from the newest message: the first page of a thread
+    // the client has not opened yet.
+    const end = before == null ? all.length : all.findIndex((m) => m.id === before)
+    if (end < 0) return { messages: [], hasMore: false }
+    let start
+    if (until) {
+      start = all.findIndex((m) => m.id === until)
+      if (start < 0 || start >= end) return { messages: [], hasMore: end > 0 }
+    } else {
+      start = Math.max(0, end - WINDOW)
+    }
+    return { messages: all.slice(start, end), hasMore: start > 0 }
+  }
+
+  // One message, folded exactly as getSession folds it (reactions, archived
+  // attachments). This is what a reaction or a removal pushes now, instead of
+  // the whole thread again: a client that has paged back keeps its pages, and
+  // nobody re-downloads a transcript to learn that one emoji changed.
+  // The first of these sessions holding a message, or null. Same scoping rule
+  // as replySnapshot: the caller decides which sessions are in reach.
+  async sessionContaining(sessionIds, messageId) {
+    if (!messageId) return null
+    for (const sessionId of sessionIds) {
+      if ((await this.getSession(sessionId)).some((m) => m.id === messageId)) return sessionId
+    }
+    return null
+  }
+  async getMessage(sessionId, messageId) {
+    return (await this.getSession(sessionId)).find((m) => m.id === messageId) || null
   }
 
   // Append-only tombstones for attachment delete/restore. The blob bytes are
