@@ -5,6 +5,9 @@ secret-keeper-ui/dist/
 # chat transcripts & session metadata — NEVER commit (contains real messages)
 server/data/
 
+# housekeeping moves out of server/data - same contents, same rule
+server/backups/
+
 # retired Kotlin API (superseded by server/) — not pushed
 secret-keeper-api/
 

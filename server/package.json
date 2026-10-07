@@ -9,6 +9,9 @@
     "chats": "node admin-cli.js",
     "gifs": "node gif-cli.js",
     "lamps": "node lamp-cli.js",
+    "backup-media": "node backup-cli.js media",
+    "backup-chats": "node backup-cli.js chats",
+    "backup-restore": "node backup-cli.js restore",
     "test": "node --test"
   },
   "dependencies": {

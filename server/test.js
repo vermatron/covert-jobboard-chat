@@ -15,6 +15,7 @@ import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, BLUE, PINK } from './lamps.js'
 import { computeCode, RateLimiter } from './auth.js'
+import { runBackup, runRestore, BackupError } from './backup.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -1891,4 +1892,114 @@ test('restore reaches a guest who is already sitting in the chat', async () => {
     g.ws.close()
     aws.close()
   })
+})
+
+// --- backup.js: move-never-remove housekeeping -----------------------------
+
+async function tmpDataDir() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'backup-'))
+  const data = path.join(root, 'data')
+  await fs.mkdir(path.join(data, 'blobs'), { recursive: true })
+  const live = crypto.randomUUID(), old = crypto.randomUUID()
+  await fs.writeFile(path.join(data, 'sessions.json'), JSON.stringify({
+    [live]: { sessionId: live, guest: 'sam', nickname: 'sam', archived: false },
+    [old]: { sessionId: old, guest: 'tt', nickname: 'tt', archived: true },
+    _admin: { adminLastLoginAt: 1 },
+  }))
+  const hex = (c) => c.repeat(64)
+  const row = (blobId) => JSON.stringify({ id: crypto.randomUUID(), from: 'guest', attachments: [{ id: 'r', blobId }], ts: 1 }) + '\n'
+  // live chat uses a; the archived chat uses b; c is used by nothing; d is in the catalogue
+  await fs.writeFile(path.join(data, `${live}.jsonl`), row(hex('a')) + '{"broken": "blobId": "' + hex('e') + '"\n')
+  await fs.writeFile(path.join(data, `${old}.jsonl`), row(hex('b')))
+  await fs.writeFile(path.join(data, 'gifs.jsonl'), JSON.stringify({ type: 'gif-add', gifId: 'g', blobId: hex('d') }) + '\n')
+  for (const n of [`${hex('a')}.png`, `${hex('b')}.jpg`, `${hex('c')}.webp`, `${hex('d')}.png`, `${hex('e')}.png`, `${hex('f')}.gif`, '.tmp-x']) {
+    await fs.writeFile(path.join(data, 'blobs', n), n)
+  }
+  return { root, data, live, old, hex }
+}
+
+test('backup media moves only non-gif blobs no unarchived chat or catalogue names, and logs from/to', async () => {
+  const { root, data, hex } = await tmpDataDir()
+  const log = await runBackup('media', { dataDir: data, backupRoot: path.join(root, 'bk') })
+  // b (archived chat only) and c (nothing) move; the corrupt row still protects e
+  assert.deepEqual(log.moved.map((m) => path.basename(m.from)).sort(), [`${hex('b')}.jpg`, `${hex('c')}.webp`])
+  assert.deepEqual(log.kept, { referenced: 2, catalogued: 1, gif: 1, other: 1 })
+  for (const m of log.moved) {
+    assert.equal(await fs.readFile(m.to, 'utf8'), path.basename(m.from)) // bytes arrived intact
+    await assert.rejects(fs.stat(m.from)) // and left the data dir
+  }
+  const onDisk = JSON.parse(await fs.readFile(path.join(log.backupDir, 'moved.json'), 'utf8'))
+  assert.deepEqual(onDisk.moved.map((m) => m.from), log.moved.map((m) => m.from))
+  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 5)
+})
+
+test('backup chats moves archived transcripts and their metadata, keeping the original session map', async () => {
+  const { root, data, live, old } = await tmpDataDir()
+  const before = await fs.readFile(path.join(data, 'sessions.json'), 'utf8')
+  const log = await runBackup('chats', { dataDir: data, backupRoot: path.join(root, 'bk') })
+  assert.deepEqual(log.moved.map((m) => m.sessionId), [old])
+  assert.equal(log.moved[0].meta.nickname, 'tt') // enough in the log to put it back
+  await assert.rejects(fs.stat(path.join(data, `${old}.jsonl`)))
+  await fs.stat(path.join(log.backupDir, 'files', `${old}.jsonl`))
+  assert.equal(await fs.readFile(path.join(log.backupDir, 'sessions.before.json'), 'utf8'), before)
+  const store = await new FileStore(data).init()
+  assert.deepEqual(store.listArchived(), [])
+  assert.deepEqual(store.listSessions().map((m) => m.sessionId), [live])
+  assert.equal(store.getAdminLastLoginAt(), 1)
+})
+
+test('backup dry run changes nothing; an unreadable session map aborts instead of moving everything', async () => {
+  const { root, data } = await tmpDataDir()
+  const bk = path.join(root, 'bk')
+  const media = await runBackup('media', { dataDir: data, backupRoot: bk, dryRun: true })
+  const chats = await runBackup('chats', { dataDir: data, backupRoot: bk, dryRun: true })
+  assert.equal(media.planned.length, 2)
+  assert.equal(chats.planned.length, 1)
+  await assert.rejects(fs.stat(bk))
+  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 7)
+
+  await fs.writeFile(path.join(data, 'sessions.json'), '{ half a file')
+  await assert.rejects(runBackup('media', { dataDir: data, backupRoot: bk }), BackupError)
+  await fs.unlink(path.join(data, 'sessions.json'))
+  await assert.rejects(runBackup('chats', { dataDir: data, backupRoot: bk }), BackupError)
+  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 7)
+})
+
+test('restore brings one person back - their chats and the media those chats use - and nobody else', async () => {
+  const { root, data, old, hex } = await tmpDataDir()
+  // a second archived person whose photo also went to backup
+  const other = crypto.randomUUID()
+  const map = JSON.parse(await fs.readFile(path.join(data, 'sessions.json'), 'utf8'))
+  map[other] = { sessionId: other, guest: 'bob', nickname: 'bob', archived: true }
+  await fs.writeFile(path.join(data, 'sessions.json'), JSON.stringify(map))
+  await fs.writeFile(path.join(data, `${other}.jsonl`), JSON.stringify({ id: 'x', from: 'guest', attachments: [{ id: 'r', blobId: hex('c') }], ts: 1 }) + '\n')
+
+  const bk = path.join(root, 'bk')
+  const media = await runBackup('media', { dataDir: data, backupRoot: bk, now: new Date(1) })
+  const chats = await runBackup('chats', { dataDir: data, backupRoot: bk, now: new Date(2) })
+  assert.equal(media.moved.length, 2)
+  assert.equal(chats.moved.length, 2)
+
+  const dry = await runRestore({ dataDir: data, locations: [bk], users: ['TT'], dryRun: true })
+  assert.deepEqual(dry.planned.map((p) => p.kind).sort(), ['chat', 'media'])
+
+  // two locations given as run folders, user matched case-insensitively
+  const log = await runRestore({ dataDir: data, locations: [media.backupDir, chats.backupDir], users: ['TT'] })
+  assert.deepEqual(log.restored.map((r) => r.relative).sort(), [`${old}.jsonl`, path.join('blobs', `${hex('b')}.jpg`)].sort())
+  await fs.stat(path.join(data, 'blobs', `${hex('b')}.jpg`))
+  await assert.rejects(fs.stat(path.join(data, 'blobs', `${hex('c')}.webp`))) // bob's stays out
+  const store = await new FileStore(data).init()
+  assert.deepEqual(store.listArchived().map((m) => m.sessionId), [old]) // back, and still archived
+  assert.equal((await store.getSession(old)).length, 1)
+  assert.ok((await fs.readdir(chats.backupDir)).some((n) => n.startsWith('restored-')))
+
+  // a second restore of the same person finds nothing to do and overwrites nothing
+  const again = await runRestore({ dataDir: data, locations: [bk], users: ['tt'] })
+  assert.equal(again.restored.length, 0)
+  assert.ok(again.skipped.length >= 1)
+
+  // no --user: everything left comes back
+  const rest = await runRestore({ dataDir: data, locations: [bk] })
+  assert.deepEqual(rest.restored.map((r) => r.kind).sort(), ['chat', 'media'])
+  assert.equal((await new FileStore(data).init()).listArchived().length, 2)
 })
