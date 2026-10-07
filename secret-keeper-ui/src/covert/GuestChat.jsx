@@ -6,6 +6,7 @@ import { GifPicker } from './gifs.jsx'
 import { MessageBubble } from './MessageBubble.jsx'
 import { Composer } from './Composer.jsx'
 import { useChatViewport } from './viewport.js'
+import { useThread, LoadEarlier } from './thread.jsx'
 import { fmt, roundToQuarterHour, dayLabel, span } from './time.js'
 
 // Separates one conversation from the next in the guest's scroll. Muted, not
@@ -23,10 +24,19 @@ function DayDivider({ label }) {
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
 // server session (previous ones are not loaded, per the 60-min rule).
 export default function GuestChat({ session, setSession, onLock }) {
-  const [messages, setMessages] = useState([])
-  // Older conversations the admin has handed back, oldest first, each with its own
-  // messages. Empty is the normal case: this side forgets by default.
+  // Older conversations the admin has handed back, oldest first. Each arrives
+  // as a header (day, span, count) with no messages; she pages one in when she
+  // asks. Empty is the normal case: this side forgets by default.
   const [past, setPast] = useState([])
+  // The open thread, paged: the server sends its newest window and older pages
+  // on request. The hook owns the scroll rules and the quote jump, and anchors
+  // the scroll when a past segment grows above her too.
+  const thread = useThread({ also: past })
+  const { messages, onHistory, onOlder, onUpdate, onMessage } = thread
+  const liveId = useRef(null) // which `older` pages belong to the live thread
+  const pastLoading = useRef(new Set()) // segments with a page in flight
+  const pastJump = useRef(null) // quote target being located or paged in
+  const [located, setLocated] = useState(null) // the server's answer to `locate`
   const [text, setText] = useState('')
   const [seenAt, setSeenAt] = useState(0) // guest's prior "last seen" ts
   const [adminLastLoginAt, setAdminLastLoginAt] = useState(null) // null = never recorded
@@ -36,20 +46,22 @@ export default function GuestChat({ session, setSession, onLock }) {
   const [gifSets, setGifSets] = useState(null) // { general: [...], curated?: [...] }
   const [showGifs, setShowGifs] = useState(false)
   const [replyTo, setReplyTo] = useState(null) // message being answered, local until sent
-  const [highlightId, setHighlightId] = useState(null) // flashed after a quote jump
   const fileRef = useRef(null)
   const inputRef = useRef(null)
-  const endRef = useRef(null)
-  const flashTimer = useRef(null)
   // Pins the overlay to the part of the screen the keyboard is not covering.
   const { style: viewportStyle } = useChatViewport()
 
   const onEvent = useCallback((ev) => {
     if (ev.type === 'history') {
-      setMessages(ev.messages)
-      // Every history the server sends carries the full set, so a thread the
-      // admin just put away disappears from the scroll the same way it arrived.
-      setPast(ev.past || [])
+      liveId.current = ev.sessionId
+      onHistory(ev)
+      // Every history the server sends carries the full set of headers, so a
+      // thread the admin just put away disappears from the scroll the same way
+      // it arrived. Pages already loaded for a segment that is still here stay.
+      setPast((prev) => (ev.past || []).map((seg) => {
+        const had = prev.find((x) => x.sessionId === seg.sessionId)
+        return had ? { ...seg, messages: had.messages, hasMore: had.hasMore } : { ...seg, messages: [], hasMore: true }
+      }))
       setSeenAt(ev.seenAt ?? 0)
       if (ev.adminLastLoginAt) setAdminLastLoginAt(ev.adminLastLoginAt)
       // Rides the history payload rather than a message type of its own. Only
@@ -57,7 +69,25 @@ export default function GuestChat({ session, setSession, onLock }) {
       // it can never silently switch the curated tab off.
       if ('curatedActive' in ev) setCuratedActive(!!ev.curatedActive)
     }
-    else if (ev.type === 'message') setMessages((m) => [...m, ev.message])
+    else if (ev.type === 'message') onMessage(ev.message)
+    else if (ev.type === 'older') {
+      if (ev.sessionId === liveId.current) onOlder(ev)
+      else {
+        // A page of an unlocked segment. Prepended like a live page, with the
+        // scroll held so the reader stays put.
+        pastLoading.current.delete(ev.sessionId)
+        const page = ev.messages || []
+        if (!page.length) pastJump.current = null // the quote target is gone
+        thread.holdScroll()
+        setPast((prev) => prev.map((seg) => {
+          if (seg.sessionId !== ev.sessionId) return seg
+          const have = new Set(seg.messages.map((x) => x.id))
+          return { ...seg, messages: page.filter((x) => !have.has(x.id)).concat(seg.messages), hasMore: !!ev.hasMore }
+        }))
+      }
+    }
+    else if (ev.type === 'located') setLocated(ev)
+    else if (ev.type === 'update') onUpdate(ev) // a reaction or removal, in place
     else if (ev.type === 'gifs') {
       // The server sends only the sets we may see; a set we may not is absent,
       // not empty. Store the payload as-is so the picker draws a tab per key.
@@ -65,7 +95,7 @@ export default function GuestChat({ session, setSession, onLock }) {
       setGifSets(sets)
     }
     else if (ev.type === 'archived') onLock() // admin archived: drop to cover site
-  }, [onLock])
+  }, [onLock, onHistory, onMessage, onOlder, onUpdate, thread.holdScroll])
 
   // Divider before the first admin message newer than what the guest last saw.
   // Keyed off the live thread only: an unlocked conversation is old by
@@ -76,15 +106,11 @@ export default function GuestChat({ session, setSession, onLock }) {
   // Blocks rather than one merged list of messages, because two conversations on
   // the same day need two headings, and read-only belongs to the thread rather
   // than to any message in it.
+  // Spans come from each segment's header, so a heading is right before a single
+  // message of that conversation has been loaded.
   const blocks = [
-    ...past.map((seg) => ({ ...seg, live: false })),
-    {
-      sessionId: 'live',
-      live: true,
-      messages,
-      firstTs: messages[0]?.ts ?? Date.now(),
-      lastTs: messages[messages.length - 1]?.ts ?? null,
-    },
+    ...past,
+    { firstTs: messages[0]?.ts ?? Date.now(), lastTs: messages[messages.length - 1]?.ts ?? null },
   ]
   // The day each block happened on, with its time span appended when two blocks
   // share a day - "Yesterday" twice says nothing about which one is which.
@@ -96,20 +122,45 @@ export default function GuestChat({ session, setSession, onLock }) {
 
   const { ready, send } = useChatSocket(session.token, onEvent)
 
-  // Lands on the newest message, including the first paint after unlocked
-  // history arrives - she should open at today, not at the top of last Tuesday.
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }) }, [messages, past])
-  useEffect(() => () => clearTimeout(flashTimer.current), []) // no stray flash after unmount
-
-  // Tapping a quote brings the original into view. Everything is already in the
-  // document (the guest loads the whole thread), so this is a scroll, not a
-  // fetch - and deliberately not a URL fragment, which would touch history.
-  function jumpTo(id) {
-    document.getElementById(`m-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    setHighlightId(id)
-    clearTimeout(flashTimer.current)
-    flashTimer.current = setTimeout(() => setHighlightId(null), 1400)
+  // Opens an unlocked segment, or pages one further back. One request per
+  // segment in flight, same rule as the live thread.
+  function loadPast(seg) {
+    if (!seg.hasMore || pastLoading.current.has(seg.sessionId)) return
+    pastLoading.current.add(seg.sessionId)
+    send({ type: 'older', sessionId: seg.sessionId, before: seg.messages[0]?.id })
   }
+
+  // Tapping a quote brings the original into view. A quote can point into the
+  // live thread or into any unlocked one, and either may not be loaded yet -
+  // the quote itself does not say which - so a miss asks the server where the
+  // message lives, then pages exactly that thread back to it.
+  function jumpTo(id) {
+    if (document.getElementById(`m-${id}`)) return thread.flash(id)
+    pastJump.current = id
+    send({ type: 'locate', id })
+  }
+
+  useEffect(() => {
+    if (!located || located.id !== pastJump.current) return
+    if (located.sessionId === liveId.current) {
+      pastJump.current = null
+      thread.jumpTo(located.id, send)
+      return
+    }
+    const seg = past.find((x) => x.sessionId === located.sessionId)
+    if (!seg || pastLoading.current.has(seg.sessionId)) { pastJump.current = null; return }
+    pastLoading.current.add(seg.sessionId)
+    send({ type: 'older', sessionId: seg.sessionId, before: seg.messages[0]?.id, until: located.id })
+  }, [located]) // eslint-disable-line react-hooks/exhaustive-deps -- reacts to the answer only
+
+  // Once the page holding a quoted past message has rendered, flash it.
+  useEffect(() => {
+    const id = pastJump.current
+    if (id && document.getElementById(`m-${id}`)) {
+      pastJump.current = null
+      thread.flash(id)
+    }
+  }, [past]) // eslint-disable-line react-hooks/exhaustive-deps
 
   function startReply(m) {
     setReplyTo(m)
@@ -165,7 +216,7 @@ export default function GuestChat({ session, setSession, onLock }) {
     })
     if (!res.ok) return
     const data = await res.json()
-    setMessages([])
+    thread.reset()
     setPast([]) // the new socket brings its own set; no stale blocks in between
     setReplyTo(null)
     setSession({ ...session, token: data.token, sessionId: data.sessionId })
@@ -209,41 +260,60 @@ export default function GuestChat({ session, setSession, onLock }) {
           </div>
         </header>
   
-        <div className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
-          {blocks.map((b, bi) => (
-            <div key={b.sessionId}>
-              {/* Only once there is something to separate. A guest with no
-                  unlocked history sees the thread exactly as before, heading and
-                  all absent. */}
-              {past.length > 0 && <DayDivider label={headings[bi]} />}
-              {b.messages.map((m, i) => (
-                <div key={m.id}>
-                  {b.live && i === unreadIdx && (
-                    <div className="my-3 flex items-center gap-2 text-xs text-chat-accent">
-                      <span className="h-px flex-1 bg-chat-accent/40" />
-                      New messages
-                      <span className="h-px flex-1 bg-chat-accent/40" />
-                    </div>
-                  )}
-                  <MessageBubble
-                    m={m}
-                    self="guest"
-                    token={session.token}
-                    highlighted={highlightId === m.id}
-                    // An old conversation is read-only, which comes out of
-                    // withholding the handlers: no ⊕ and no 🗑. Reply and
-                    // quote-jump stay, and the reply lands in today's thread -
-                    // the server resolves the quote, then appends here.
-                    onReply={startReply}
-                    onJump={jumpTo}
-                    onReact={b.live ? react : undefined}
-                    onDeleteAttachment={b.live ? deleteAttachment : undefined}
-                  />
-                </div>
+        <div ref={thread.listRef} className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
+          {past.map((seg, si) => (
+            <div key={seg.sessionId} className="space-y-2">
+              <DayDivider label={headings[si]} />
+              {seg.hasMore && (
+                <LoadEarlier
+                  label={seg.messages.length ? 'Load earlier' : 'Show conversation'}
+                  onClick={() => loadPast(seg)}
+                />
+              )}
+              {seg.messages.map((m) => (
+                <MessageBubble
+                  key={m.id}
+                  m={m}
+                  self="guest"
+                  token={session.token}
+                  highlighted={thread.highlightId === m.id}
+                  // An old conversation is read-only, which comes out of
+                  // withholding the handlers: no ⊕ and no 🗑. Reply and
+                  // quote-jump stay, and the reply lands in today's thread -
+                  // the server resolves the quote, then appends here.
+                  onReply={startReply}
+                  onJump={jumpTo}
+                />
               ))}
             </div>
           ))}
-          <div ref={endRef} />
+          {/* Only once there is something to separate. A guest with no
+              unlocked history sees the thread exactly as before, heading and
+              all absent. */}
+          {past.length > 0 && <DayDivider label={headings[past.length]} />}
+          {thread.hasMore && <LoadEarlier onClick={() => thread.loadEarlier(send)} />}
+          {messages.map((m, i) => (
+            <div key={m.id}>
+              {i === unreadIdx && (
+                <div className="my-3 flex items-center gap-2 text-xs text-chat-accent">
+                  <span className="h-px flex-1 bg-chat-accent/40" />
+                  New messages
+                  <span className="h-px flex-1 bg-chat-accent/40" />
+                </div>
+              )}
+              <MessageBubble
+                m={m}
+                self="guest"
+                token={session.token}
+                highlighted={thread.highlightId === m.id}
+                onReply={startReply}
+                onJump={jumpTo}
+                onReact={react}
+                onDeleteAttachment={deleteAttachment}
+              />
+            </div>
+          ))}
+          <div ref={thread.endRef} />
         </div>
   
         {showGifs && (

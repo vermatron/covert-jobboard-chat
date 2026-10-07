@@ -25,6 +25,10 @@ import net from 'node:net'
 
 const ADMIN_KEY = '_admin' // see store.js: reserved, never a session
 const NON_GIF = new Set(['.png', '.jpg', '.webp']) // blobs.js allowlist minus gif
+// A blob's derived files under blobs/thumbs/ (see THUMB_SIZES in blobs.js).
+// Spelled out rather than imported: blobs.js pulls in sharp, and a file mover
+// should not need an image library to load.
+const THUMB_FILES = ['.sm.webp', '.md.webp', '.json']
 // A reference is a "blobId" field anywhere in a row. Matched as text rather than
 // parsed, so a row that no longer parses still protects the bytes it names.
 const BLOB_REF = /"blobId"\s*:\s*"([^"\\]+)"/g
@@ -101,7 +105,24 @@ export async function planMedia(dataDir) {
     else if (name.startsWith('.') || !NON_GIF.has(ext)) kept.other++
     else if (live.has(blobId)) kept.referenced++
     else if (catalogued.has(blobId)) kept.catalogued++
-    else moves.push({ relative: path.join('blobs', name), blobId, size: stat.size, mtime: stat.mtime.toISOString() })
+    else {
+      moves.push({ relative: path.join('blobs', name), blobId, size: stat.size, mtime: stat.mtime.toISOString() })
+      // Its renditions go with it (see blobs.js). Left behind they would be
+      // orphans: never served, since the blob route checks the original first,
+      // but still a copy of the photo sitting in DATA_DIR. Same blobId, so
+      // restore brings them back with the original.
+      for (const t of THUMB_FILES) {
+        const relative = path.join('blobs', 'thumbs', `${blobId}${t}`)
+        let ts
+        try {
+          ts = await fs.stat(path.join(dataDir, relative))
+        } catch (e) {
+          if (e.code === 'ENOENT') continue
+          throw e
+        }
+        if (ts.isFile()) moves.push({ relative, blobId, thumbnail: true, size: ts.size, mtime: ts.mtime.toISOString() })
+      }
+    }
   }
   return { moves, kept, liveSessions: liveSessions.length }
 }

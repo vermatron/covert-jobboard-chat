@@ -8,6 +8,7 @@
     "codes": "node -e \"import('./auth.js').then(a=>{console.log('guest code:',a.computeCode(),'(day*month+year)');console.log('admin password:',a.adminPassword())})\"",
     "chats": "node admin-cli.js",
     "gifs": "node gif-cli.js",
+    "thumbs": "node thumbs-cli.js",
     "lamps": "node lamp-cli.js",
     "backup-media": "node backup-cli.js media",
     "backup-chats": "node backup-cli.js chats",
@@ -15,6 +16,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "sharp": "^0.35.5",
     "ws": "^8.18.0"
   }
 }

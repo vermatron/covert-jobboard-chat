@@ -16,7 +16,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 // One tab per key received means a single-set payload renders with no visible
 // seam - no greyed-out tab hinting at something you were not given.
 
-const PAGE = 24 // grid page size; "More" appends another page
+const PAGE = 12 // grid page size; "More" appends another page
 
 // Stable tab order, with any future shelf falling in after the two known ones.
 const ORDER = ['general', 'curated']
@@ -127,10 +127,12 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
   )
 }
 
-// One tile. There is no server-side thumbnailing, so each tile pulls the
-// full-size blob - a bubble pulled one image, a grid pulls dozens. Hence both
-// the paging above and the observer here: bytes are only requested once a tile
-// is near the viewport.
+// One tile. Each tile asks for `size=sm`, a small animated copy the server
+// derives from the original gif, not the full-size blob: a bubble pulls one
+// image, a grid pulls a dozen at once, and full-size gifs at that count were
+// what made the picker look broken. The paging above and the observer here
+// still matter on top of that: bytes are only requested once a tile is near
+// the viewport, and only a page at a time.
 function LazyGif({ gif, token, onPick }) {
   const ref = useRef(null)
   const [visible, setVisible] = useState(false)
@@ -156,9 +158,10 @@ function LazyGif({ gif, token, onPick }) {
     >
       {visible && (
         <img
-          src={`/api/blob/${gif.blobId}?token=${token}`}
+          src={`/api/blob/${gif.blobId}?token=${token}&size=sm`}
           alt=""
           loading="lazy"
+          decoding="async"
           className="h-full w-full object-cover"
         />
       )}
