@@ -483,6 +483,26 @@ A reaction is deliberately **not** a message. It doesn't advance the 60-minute
 session clock and doesn't flip the green icons, so a stale thread can't be kept
 alive, or a signal raised, by tapping an emoji.
 
+## Housekeeping: moving things out of `server/data` (and back)
+
+Two tasks shrink `server/data` without deleting anything. Both move files into a backup folder and write a log of what went where, and a third task moves them back. Stop the server first: it keeps `sessions.json` in memory and would write moved chats straight back on its next save. The CLI refuses to run while something is listening on `PORT`, unless you pass `--force`.
+
+```bash
+cd server
+npm run backup-media                         # non-gif media no unarchived chat uses
+npm run backup-chats                         # archived chats: transcript + sessions.json entry
+npm run backup-restore                       # everything in server/backups goes back
+npm run backup-restore -- --user=tt          # only tt's chats, plus the media they use
+npm run backup-restore -- <run-or-root>... --user=tt,sam   # from specific backup locations
+npm run backup-media -- --dry-run            # any task: list what would move, change nothing
+npm run backup-chats -- --to=/mnt/usb/bk     # backup root (default $BACKUP_DIR or server/backups)
+```
+
+- **What `backup-media` moves:** `png`, `jpg` and `webp` blobs that no unarchived session's transcript names and the gif catalogue doesn't list. Each one takes its thumbnails from `blobs/thumbs/` with it, and restore brings them back together. Gifs never move. A photo deleted with 🗑 in a live chat counts as still used, because `restore-attachment` can bring it back. If `sessions.json` is missing or doesn't parse, the run stops: otherwise every photo would look unused.
+- **What `backup-chats` moves:** every archived session's `<id>.jsonl`, plus its `sessions.json` entry. The full entry goes into the log, and the untouched `sessions.json` is saved alongside it as `sessions.before.json`.
+- **Where things go:** each run creates its own `<task>-<timestamp>/` folder. Files keep their `server/data`-relative path under `files/`, and `moved.json` lists each one's `from`, `to`, size and time. The log is rewritten after every move, so an interrupted run still describes what it did. `server/backups/` is gitignored, since it holds the same real messages as `server/data/`.
+- **Restore:** give it run folders, backup roots, or a mix (default: the backup root). With `--user`, a chat is that person's if its logged entry names them, and a photo is theirs if one of their transcripts references it. Those transcripts can already be in `server/data` or be coming back in the same run. Restored chats come back archived, as they left, so you reopen one from the history panel. Nothing in `server/data` is overwritten: a file already there, or a session id already in `sessions.json`, is skipped and stays in the backup. `moved.json` is never edited. Instead, each run folder a restore used gets a `restored-<timestamp>.json` next to it.
+
 ## Tests
 
 ```bash
