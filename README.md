@@ -176,9 +176,15 @@ history list: one timeline, oldest first. If she is sitting in the chat when you
 restore it, it turns up while she watches; **Archive** takes it back off the same
 way.
 
+The heading arrives on its own, with a **Show conversation** control under it.
+Its messages are fetched only when she taps that, a page at a time like today's
+thread, so handing back a long conversation full of photos costs her nothing
+until she reads it.
+
 Old messages are read-only in place. No ⊕ and no 🗑 - but she can **quote** any
 of them, and that reply lands in **today's** thread with the quote attached.
-Tapping the quote scrolls up to the original, which is already on the page.
+Tapping the quote scrolls up to the original, paging in whichever thread holds
+it first if that part is not loaded yet.
 
 So every guest write still goes to exactly one thread, which is what keeps
 one-live-thread, the unread clocks, and the cover-site signals honest. The
@@ -319,6 +325,30 @@ Restore a deleted attachment (command-line only, like chat restore):
 cd server
 npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see it
 ```
+
+### Thumbnails
+
+Every blob gets two webp renditions next to it in `data/blobs/thumbs/`: `sm`
+(200px longest side, for the gif picker) and `md` (480px, for chat bubbles),
+plus a `<blobId>.json` holding the original's displayed `{ w, h }`. Gifs
+become animated webp, so they still move. Asking for one is
+`/api/blob/<id>?token=…&size=sm|md`. If the rendition isn't built yet, or the
+size isn't one of those two, the original is served. The full-screen viewer
+always gets the original.
+
+New uploads are rendered in the background, one at a time, after the upload
+returns. To build renditions for blobs from before this existed (safe to run
+while the server is up, and safe to re-run):
+
+```bash
+cd server
+npm run thumbs
+```
+
+Thumbnails are derived data. Deleting `thumbs/` loses nothing, and
+`npm run thumbs` rebuilds it. A rough idea of the savings: a 3 MB phone photo
+becomes about 50 KB at `md`, and a 3 MB reaction gif becomes a few hundred KB
+at `sm`.
 
 ## Gif catalogue
 
@@ -468,7 +498,7 @@ npm run backup-media -- --dry-run            # any task: list what would move, c
 npm run backup-chats -- --to=/mnt/usb/bk     # backup root (default $BACKUP_DIR or server/backups)
 ```
 
-- **What `backup-media` moves:** `png`, `jpg` and `webp` blobs that no unarchived session's transcript names and the gif catalogue doesn't list. Gifs never move. A photo deleted with 🗑 in a live chat counts as still used, because `restore-attachment` can bring it back. If `sessions.json` is missing or doesn't parse, the run stops: otherwise every photo would look unused.
+- **What `backup-media` moves:** `png`, `jpg` and `webp` blobs that no unarchived session's transcript names and the gif catalogue doesn't list. Each one takes its thumbnails from `blobs/thumbs/` with it, and restore brings them back together. Gifs never move. A photo deleted with 🗑 in a live chat counts as still used, because `restore-attachment` can bring it back. If `sessions.json` is missing or doesn't parse, the run stops: otherwise every photo would look unused.
 - **What `backup-chats` moves:** every archived session's `<id>.jsonl`, plus its `sessions.json` entry. The full entry goes into the log, and the untouched `sessions.json` is saved alongside it as `sessions.before.json`.
 - **Where things go:** each run creates its own `<task>-<timestamp>/` folder. Files keep their `server/data`-relative path under `files/`, and `moved.json` lists each one's `from`, `to`, size and time. The log is rewritten after every move, so an interrupted run still describes what it did. `server/backups/` is gitignored, since it holds the same real messages as `server/data/`.
 - **Restore:** give it run folders, backup roots, or a mix (default: the backup root). With `--user`, a chat is that person's if its logged entry names them, and a photo is theirs if one of their transcripts references it. Those transcripts can already be in `server/data` or be coming back in the same run. Restored chats come back archived, as they left, so you reopen one from the history panel. Nothing in `server/data` is overwritten: a file already there, or a session id already in `sessions.json`, is skipped and stays in the backup. `moved.json` is never edited. Instead, each run folder a restore used gets a `restored-<timestamp>.json` next to it.

@@ -31,6 +31,13 @@ export async function uploadFile(token, file) {
 // always general-purpose; only the gate was specific, so the gate is gone.
 // `curatedActive` still does its real job, which is which gif shelves the picker
 // shows.
+//
+// Two sizes per attachment. The bubble shows `size=md`, a downscaled copy the
+// server derives from the original, and only once it is near the screen
+// (loading="lazy"): a thread with a hundred photos opens at the bottom, so
+// eager loading used to pull every one of them at full size and park the gif
+// picker's requests behind them. The viewer is the one place that asks for the
+// original, because it is the one place the extra pixels are visible.
 export function Attachments({ attachments, token, onDelete }) {
   const [viewing, setViewing] = useState(null) // { src, alt } | null
   if (!attachments?.length) return null
@@ -45,14 +52,10 @@ export function Attachments({ attachments, token, onDelete }) {
           </div>
         ) : (
           <div key={a.id} className="group relative">
-            <img
-              src={src}
-              alt={a.name}
-              className="max-h-60 max-w-full cursor-zoom-in rounded-lg"
-              onClick={() => setViewing({ src, alt: a.name })}
-              role="button"
-              tabIndex={0}
-              aria-label={`View ${a.name} full screen`}
+            <Thumb
+              a={a}
+              src={`${src}&size=md`}
+              onOpen={() => setViewing({ src, alt: a.name })}
             />
             {onDelete && (
               <button
@@ -78,6 +81,48 @@ export function Attachments({ attachments, token, onDelete }) {
   )
 }
 
+const MAX_H = 240 // px, the same cap as max-h-60
+
+// The bubble image. Its box is sized BEFORE any bytes arrive, because a lazy
+// image that starts at zero height and grows on load pushes everything below
+// it, and the thread is pinned to the bottom: each late arrival would shove the
+// newest message out from under the reader.
+//
+//  - With `w`/`h` on the ref (the server adds them from its thumbnail
+//    metadata), the box is the image's real shape, scaled to fit MAX_H and
+//    narrowed further by max-w-full on a phone.
+//  - Without them (a blob the server has not measured yet), a modest square
+//    placeholder holds the space and lets go once the image has loaded.
+//
+// The faint background stays until load either way, so a slow image reads as
+// "on its way" rather than as a gap in the conversation.
+function Thumb({ a, src, onOpen }) {
+  const [loaded, setLoaded] = useState(false)
+  const sized = a.w > 0 && a.h > 0
+  const style = sized
+    ? { width: Math.round(a.h > MAX_H ? (a.w * MAX_H) / a.h : a.w), aspectRatio: `${a.w} / ${a.h}`, height: 'auto' }
+    : undefined
+  return (
+    <img
+      src={src}
+      alt={a.name}
+      width={sized ? a.w : undefined}
+      height={sized ? a.h : undefined}
+      loading="lazy"
+      decoding="async"
+      onLoad={() => setLoaded(true)}
+      style={style}
+      className={`max-h-60 max-w-full cursor-zoom-in rounded-lg ${loaded ? '' : 'bg-white/5'} ${
+        sized || loaded ? '' : 'min-h-32 min-w-32'
+      }`}
+      onClick={onOpen}
+      role="button"
+      tabIndex={0}
+      aria-label={`View ${a.name} full screen`}
+    />
+  )
+}
+
 // Full-screen viewer: a CSS overlay driven by React state, and deliberately
 // nothing more. Every other obvious approach breaks one of the four constraints
 // (stay in the document, don't touch the URL, don't download, don't disturb the
@@ -97,8 +142,8 @@ export function Attachments({ attachments, token, onDelete }) {
 //     Esc would also mean two things at once.
 //   - <a download>: writes the file to disk, which is the opposite of the point.
 //
-// The bytes are already in the document from the thumbnail, so opening this
-// issues no request.
+// The bubble holds only the downscaled copy, so opening this issues exactly one
+// request: the original, fetched on tap and dropped with the overlay.
 //
 // NOTE, deliberately: the idle timer is NOT suppressed while this is open. No
 // keep-alive, no periodic bump(), no interval. Opening it is a tap so the

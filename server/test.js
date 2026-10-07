@@ -16,6 +16,7 @@ import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, BLUE, PINK } from './lamps.js'
 import { computeCode, RateLimiter } from './auth.js'
 import { runBackup, runRestore, BackupError } from './backup.js'
+import sharp from 'sharp'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -1433,6 +1434,16 @@ test('lamp taps are rate limited without blocking honest use', async () => {
   })
 })
 
+// An unlocked segment arrives as a header; its messages are paged in on
+// request, the way the guest's "Show conversation" control asks for them.
+async function openSegment(g, sessionId) {
+  g.ws.send(JSON.stringify({ type: 'older', sessionId }))
+  await settle()
+  const page = g.last('older')
+  assert.equal(page?.sessionId, sessionId, 'the page is for the segment asked about')
+  return page
+}
+
 // --- history: restore, and what auto-archive does around it -----------------
 // The rule these guard: creating a session retires the thread it supersedes, and
 // never one the admin restored by hand. Without that, the guest's next ordinary
@@ -1705,10 +1716,14 @@ test('a restored thread reaches the guest as a past segment; an archived one doe
     const h = after.last('history')
     assert.equal(h.past.length, 1, 'restoring is what shares it')
     const seg = h.past[0]
-    assert.equal(seg.messages.length, 1)
-    assert.equal(seg.messages[0].text, 'about last tuesday')
+    assert.equal(seg.messages, undefined, 'a header, not the thread: nothing is shipped until she asks')
+    assert.equal(seg.count, 1)
     assert.equal(typeof seg.firstTs, 'number')
     assert.equal(typeof seg.lastTs, 'number')
+    const page = await openSegment(after, seg.sessionId)
+    assert.equal(page.messages.length, 1)
+    assert.equal(page.messages[0].text, 'about last tuesday')
+    assert.equal(page.hasMore, false)
     assert.equal(h.messages.length, 0, 'her live thread is still empty and still separate')
     after.ws.close()
     aws.close()
@@ -1778,7 +1793,7 @@ test('the guest can quote an unlocked message, and the reply lands in today thre
 
     const g = await wsWatch(base, fresh.token)
     await settle()
-    const quoted = g.last('history').past[0].messages[0]
+    const quoted = (await openSegment(g, old.sessionId)).messages[0]
     g.ws.send(JSON.stringify({ type: 'send', text: 'found it', replyToId: quoted.id }))
     await settle()
 
@@ -1860,7 +1875,7 @@ test('reading unlocked history moves no clock on it and lights nothing on the co
 
     const g = await wsWatch(base, fresh.token)
     await settle()
-    assert.equal(g.last('history').past[0].messages.length, 2, 'she reads both')
+    assert.equal((await openSegment(g, old.sessionId)).messages.length, 2, 'she reads both')
     g.ws.close()
     await settle()
 
@@ -1887,7 +1902,7 @@ test('restore reaches a guest who is already sitting in the chat', async () => {
 
     const h = g.last('history')
     assert.equal(h.past.length, 1, 'it turns up while she is looking, not on her next sign-in')
-    assert.equal(h.past[0].messages[0].text, 'the one she cannot reach')
+    assert.equal((await openSegment(g, old.sessionId)).messages[0].text, 'the one she cannot reach')
     assert.equal(h.sessionId, fresh.sessionId, 'and the push is addressed to the thread she is in')
     g.ws.close()
     aws.close()
@@ -1915,6 +1930,11 @@ async function tmpDataDir() {
   for (const n of [`${hex('a')}.png`, `${hex('b')}.jpg`, `${hex('c')}.webp`, `${hex('d')}.png`, `${hex('e')}.png`, `${hex('f')}.gif`, '.tmp-x']) {
     await fs.writeFile(path.join(data, 'blobs', n), n)
   }
+  // renditions for a kept photo (a), a moved one (b) and a gif (f); b's md is missing
+  await fs.mkdir(path.join(data, 'blobs', 'thumbs'))
+  for (const n of [`${hex('a')}.sm.webp`, `${hex('a')}.md.webp`, `${hex('a')}.json`, `${hex('b')}.sm.webp`, `${hex('b')}.json`, `${hex('f')}.sm.webp`]) {
+    await fs.writeFile(path.join(data, 'blobs', 'thumbs', n), n)
+  }
   return { root, data, live, old, hex }
 }
 
@@ -1922,7 +1942,12 @@ test('backup media moves only non-gif blobs no unarchived chat or catalogue name
   const { root, data, hex } = await tmpDataDir()
   const log = await runBackup('media', { dataDir: data, backupRoot: path.join(root, 'bk') })
   // b (archived chat only) and c (nothing) move; the corrupt row still protects e
-  assert.deepEqual(log.moved.map((m) => path.basename(m.from)).sort(), [`${hex('b')}.jpg`, `${hex('c')}.webp`])
+  // b's thumbnails travel with it; a's and the gif's stay
+  assert.deepEqual(log.moved.map((m) => path.basename(m.from)).sort(),
+    [`${hex('b')}.jpg`, `${hex('b')}.json`, `${hex('b')}.sm.webp`, `${hex('c')}.webp`])
+  assert.deepEqual((await fs.readdir(path.join(data, 'blobs', 'thumbs'))).sort(),
+    [`${hex('a')}.json`, `${hex('a')}.md.webp`, `${hex('a')}.sm.webp`, `${hex('f')}.sm.webp`])
+  assert.ok(log.moved.find((m) => m.from.endsWith(`${hex('b')}.json`)).to.includes(path.join('files', 'blobs', 'thumbs')))
   assert.deepEqual(log.kept, { referenced: 2, catalogued: 1, gif: 1, other: 1 })
   for (const m of log.moved) {
     assert.equal(await fs.readFile(m.to, 'utf8'), path.basename(m.from)) // bytes arrived intact
@@ -1930,7 +1955,7 @@ test('backup media moves only non-gif blobs no unarchived chat or catalogue name
   }
   const onDisk = JSON.parse(await fs.readFile(path.join(log.backupDir, 'moved.json'), 'utf8'))
   assert.deepEqual(onDisk.moved.map((m) => m.from), log.moved.map((m) => m.from))
-  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 5)
+  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 6) // 5 blobs + thumbs/
 })
 
 test('backup chats moves archived transcripts and their metadata, keeping the original session map', async () => {
@@ -1953,16 +1978,16 @@ test('backup dry run changes nothing; an unreadable session map aborts instead o
   const bk = path.join(root, 'bk')
   const media = await runBackup('media', { dataDir: data, backupRoot: bk, dryRun: true })
   const chats = await runBackup('chats', { dataDir: data, backupRoot: bk, dryRun: true })
-  assert.equal(media.planned.length, 2)
+  assert.equal(media.planned.length, 4) // b, its two renditions, and c
   assert.equal(chats.planned.length, 1)
   await assert.rejects(fs.stat(bk))
-  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 7)
+  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 8)
 
   await fs.writeFile(path.join(data, 'sessions.json'), '{ half a file')
   await assert.rejects(runBackup('media', { dataDir: data, backupRoot: bk }), BackupError)
   await fs.unlink(path.join(data, 'sessions.json'))
   await assert.rejects(runBackup('chats', { dataDir: data, backupRoot: bk }), BackupError)
-  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 7)
+  assert.equal((await fs.readdir(path.join(data, 'blobs'))).length, 8)
 })
 
 test('restore brings one person back - their chats and the media those chats use - and nobody else', async () => {
@@ -1977,16 +2002,20 @@ test('restore brings one person back - their chats and the media those chats use
   const bk = path.join(root, 'bk')
   const media = await runBackup('media', { dataDir: data, backupRoot: bk, now: new Date(1) })
   const chats = await runBackup('chats', { dataDir: data, backupRoot: bk, now: new Date(2) })
-  assert.equal(media.moved.length, 2)
+  assert.equal(media.moved.length, 4)
   assert.equal(chats.moved.length, 2)
 
   const dry = await runRestore({ dataDir: data, locations: [bk], users: ['TT'], dryRun: true })
-  assert.deepEqual(dry.planned.map((p) => p.kind).sort(), ['chat', 'media'])
+  assert.deepEqual(dry.planned.map((p) => p.kind).sort(), ['chat', 'media', 'media', 'media'])
 
   // two locations given as run folders, user matched case-insensitively
   const log = await runRestore({ dataDir: data, locations: [media.backupDir, chats.backupDir], users: ['TT'] })
-  assert.deepEqual(log.restored.map((r) => r.relative).sort(), [`${old}.jsonl`, path.join('blobs', `${hex('b')}.jpg`)].sort())
+  assert.deepEqual(log.restored.map((r) => r.relative).sort(), [
+    `${old}.jsonl`, path.join('blobs', `${hex('b')}.jpg`),
+    path.join('blobs', 'thumbs', `${hex('b')}.json`), path.join('blobs', 'thumbs', `${hex('b')}.sm.webp`),
+  ].sort())
   await fs.stat(path.join(data, 'blobs', `${hex('b')}.jpg`))
+  await fs.stat(path.join(data, 'blobs', 'thumbs', `${hex('b')}.sm.webp`)) // renditions came home too
   await assert.rejects(fs.stat(path.join(data, 'blobs', `${hex('c')}.webp`))) // bob's stays out
   const store = await new FileStore(data).init()
   assert.deepEqual(store.listArchived().map((m) => m.sessionId), [old]) // back, and still archived
@@ -2003,3 +2032,356 @@ test('restore brings one person back - their chats and the media those chats use
   assert.deepEqual(rest.restored.map((r) => r.kind).sort(), ['chat', 'media'])
   assert.equal((await new FileStore(data).init()).listArchived().length, 2)
 })
+
+test('unlocked threads stay headers on every history push, and page in only on request', async () => {
+  await withServer(async (base) => {
+    const { old, fresh } = await twoThreads(base, 'kim', 'from the archive')
+    const other = await twoThreads(base, 'lee', 'not kim\'s to read')
+    const a = await adminAuth(base)
+    const { ws: aws } = await wsWatch(base, a.token)
+    await settle()
+    aws.send(JSON.stringify({ type: 'restore', sessionId: old.sessionId }))
+    aws.send(JSON.stringify({ type: 'restore', sessionId: other.old.sessionId }))
+    await settle()
+
+    const g = await wsWatch(base, fresh.token)
+    await settle()
+    g.ws.send(JSON.stringify({ type: 'send', text: 'today' }))
+    await settle()
+    // A react re-pushes nothing heavy: the past rides as headers, if at all.
+    const today = g.last('message').message
+    g.ws.send(JSON.stringify({ type: 'react', messageId: today.id, emoji: '👍' }))
+    await settle()
+    for (const h of g.seen.filter((f) => f.type === 'history')) {
+      for (const seg of h.past) assert.equal(seg.messages, undefined, 'no history push carries a past thread')
+    }
+
+    // Her own unlocked thread pages in; someone else's is refused outright.
+    const page = await openSegment(g, old.sessionId)
+    assert.equal(page.messages[0].text, 'from the archive')
+    const olderBefore = g.seen.filter((f) => f.type === 'older').length
+    g.ws.send(JSON.stringify({ type: 'older', sessionId: other.old.sessionId }))
+    await settle()
+    assert.equal(g.seen.filter((f) => f.type === 'older').length, olderBefore, 'another person\'s thread is not in reach')
+
+    // locate answers for her threads only.
+    const target = page.messages[0].id
+    g.ws.send(JSON.stringify({ type: 'locate', id: target }))
+    await settle()
+    assert.deepEqual(g.last('located'), { type: 'located', id: target, sessionId: old.sessionId })
+    const foreign = (await openSegment(await wsWatch(base, other.fresh.token), other.old.sessionId)).messages[0].id
+    g.ws.send(JSON.stringify({ type: 'locate', id: foreign }))
+    await settle()
+    assert.equal(g.last('located').sessionId, null, 'a message in someone else\'s thread is not found')
+    g.ws.close()
+    aws.close()
+  })
+})
+
+// ============================================================================
+// Thumbnails (blobs.js renditions + /api/blob ?size=). Fixtures are generated
+// with sharp at test time so nothing binary is committed.
+// ============================================================================
+
+async function jpegFixture({ width = 1200, height = 800, orientation } = {}) {
+  let img = sharp({ create: { width, height, channels: 3, noise: { type: 'gaussian', mean: 128, sigma: 40 } } }).jpeg({ quality: 90 })
+  if (orientation) img = img.withMetadata({ orientation })
+  return img.toBuffer()
+}
+
+async function gifFixture({ frames = 4, width = 400, height = 300 } = {}) {
+  const pages = []
+  for (let f = 0; f < frames; f++) {
+    pages.push(await sharp({ create: { width, height, channels: 3, background: { r: f * 60, g: 80, b: 200 - f * 40 } } }).png().toBuffer())
+  }
+  return sharp(pages, { join: { animated: true } }).gif({ delay: 100 }).toBuffer()
+}
+
+test('thumbnails: a jpeg gets sm and md webp renditions, EXIF-rotated, with display dims recorded', async () => {
+  const b = await tmpBlobs()
+  // Stored 1200x800 but tagged "rotate 90": a phone portrait shot. Displayed it
+  // is 800x1200, and that is what the bubble must reserve.
+  const meta = await b.write(Readable.from([await jpegFixture({ orientation: 6 })]), { mime: 'image/jpeg', name: 'p.jpg' })
+  assert.equal(await b.queueThumbs(meta.blobId), true)
+
+  assert.deepEqual(b.dims(meta.blobId), { w: 800, h: 1200 })
+  const md = await b.thumb(meta.blobId, 'md')
+  const sm = await b.thumb(meta.blobId, 'sm')
+  assert.equal(md.mime, 'image/webp')
+  const mdMeta = await sharp(md.file).metadata()
+  assert.equal(mdMeta.format, 'webp')
+  assert.deepEqual([mdMeta.width, mdMeta.height], [320, 480], 'longest side 480, portrait kept')
+  assert.equal(mdMeta.orientation, undefined, 'EXIF is not carried into the rendition')
+  const smMeta = await sharp(sm.file).metadata()
+  assert.equal(Math.max(smMeta.width, smMeta.height), 200)
+  assert.ok(md.size < meta.size, 'the point is fewer bytes')
+})
+
+test('thumbnails: an animated gif becomes an animated webp, and dims are one frame', async () => {
+  const b = await tmpBlobs()
+  const meta = await b.write(Readable.from([await gifFixture()]), { mime: 'image/gif', name: 'g.gif' })
+  assert.equal(await b.queueThumbs(meta.blobId), true)
+  assert.deepEqual(b.dims(meta.blobId), { w: 400, h: 300 }, 'pageHeight, not the whole frame strip')
+  const sm = await b.thumb(meta.blobId, 'sm')
+  const m = await sharp(sm.file, { animated: true }).metadata()
+  assert.equal(m.format, 'webp')
+  assert.ok(m.pages > 1, 'the thumbnail still moves')
+  assert.equal(m.width, 200)
+})
+
+test('thumbnails: a miss returns null and queues once; dims survive a re-init; junk never throws', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'blobs-'))
+  let b = await new BlobStore(dir).init()
+  // Dropped in by hand (the way pre-thumbnail blobs exist on disk), so write()
+  // never queued anything for it.
+  const bytes = await jpegFixture()
+  const id = crypto.createHash('sha256').update(bytes).digest('hex')
+  await fs.writeFile(path.join(b.dir, `${id}.jpg`), bytes)
+
+  assert.equal(b.dims(id), null)
+  assert.equal(await b.thumb(id, 'md'), null, 'not built yet: caller serves the original')
+  assert.equal(b._inflight.has(id), true, 'the miss queued the work')
+  assert.equal(b.queueThumbs(id), b._inflight.get(id), 'a second ask shares the in-flight job')
+  assert.equal(await b.queueThumbs(id), true)
+  assert.ok(await b.thumb(id, 'md'))
+
+  b = await new BlobStore(dir).init()
+  assert.deepEqual(b.dims(id), { w: 1200, h: 800 }, 'loaded from the sidecar at init')
+  assert.deepEqual(await b.listIds(), [id], 'thumbs/ and its files are not blobs')
+
+  // Undecodable bytes: logged, remembered, and the original is untouched.
+  const junk = await b.write(Readable.from([Buffer.from('GIF89a-not-really')]), { mime: 'image/gif', name: 'x.gif' })
+  assert.equal(await b.queueThumbs(junk.blobId), false)
+  assert.equal(b._failed.has(junk.blobId), true, 'not retried forever')
+  assert.equal(await b.queueThumbs(junk.blobId), false)
+  assert.ok(await b.read(junk.blobId))
+  assert.equal(await b.thumb(junk.blobId, 'nope'), null)
+  assert.equal(await b.thumb('../etc/passwd', 'md'), null)
+})
+
+test('blob route: ?size=md serves webp once built, the original without it or for a bad size, 404 without a token', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'thumbs')
+    const bytes = await jpegFixture()
+    const up = await fetch(base + '/api/upload', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${g.token}`, 'content-type': 'image/jpeg', 'x-filename': 'p.jpg' },
+      body: bytes,
+    }).then((r) => r.json())
+    const url = (q) => `${base}/api/blob/${up.blobId}${q}`
+
+    // Rendered in the background after the upload answered; poll for it.
+    let md
+    for (let i = 0; i < 100; i++) {
+      md = await fetch(url(`?token=${g.token}&size=md`))
+      if (md.headers.get('content-type') === 'image/webp') break
+      await md.arrayBuffer()
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    assert.equal(md.headers.get('content-type'), 'image/webp')
+    const mdBytes = Buffer.from(await md.arrayBuffer())
+    assert.ok(mdBytes.length < bytes.length)
+    assert.equal(md.headers.get('cache-control'), null, 'no caching headers added')
+
+    const orig = await fetch(url(`?token=${g.token}`))
+    assert.equal(orig.headers.get('content-type'), 'image/jpeg')
+    assert.equal(Buffer.from(await orig.arrayBuffer()).length, bytes.length)
+
+    const bad = await fetch(url(`?token=${g.token}&size=huge`))
+    assert.equal(bad.headers.get('content-type'), 'image/jpeg', 'unknown size falls back to the original')
+    await bad.arrayBuffer()
+
+    assert.equal((await fetch(url('?size=md'))).status, 404)
+    assert.equal((await fetch(url('?token=nope&size=md'))).status, 404)
+  })
+})
+
+// =============================================================================
+// --- history paging and in-place updates (agent B block) ---------------------
+// A thread used to arrive whole on open, and arrive whole again after every
+// reaction. These pin the replacement: a newest window plus `hasMore`, older
+// pages on request, and single-message `update` frames that leave paged-back
+// history alone.
+// =============================================================================
+
+const { WINDOW, WINDOW_MAX } = await import('./store.js')
+
+async function fillThread(s, sessionId, n, { from = (i) => (i % 2 ? 'admin' : 'guest'), t0 = 10_000 } = {}) {
+  const out = []
+  for (let i = 0; i < n; i++) out.push(await s.append(sessionId, { from: from(i), text: `m${i}` }, t0 + i))
+  return out
+}
+
+test('getWindow hands over the newest WINDOW messages and says whether more exist', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('pat', 'Pat', 1000)
+  const all = await fillThread(s, sess.sessionId, WINDOW + 7)
+  const w = await s.getWindow(sess.sessionId)
+  assert.equal(w.messages.length, WINDOW)
+  assert.equal(w.hasMore, true)
+  assert.deepEqual(w.messages.map((m) => m.id), all.slice(7).map((m) => m.id))
+
+  const small = await s.createSession('ivy', 'Ivy', 1000)
+  await fillThread(s, small.sessionId, 3)
+  const ws = await s.getWindow(small.sessionId)
+  assert.equal(ws.messages.length, 3)
+  assert.equal(ws.hasMore, false)
+})
+
+test('the guest window stretches back to the first unread admin message, but only so far', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('pat', 'Pat', 1000)
+  // 100 messages, all admin; the guest last saw message 30.
+  const all = await fillThread(s, sess.sessionId, 100, { from: () => 'admin' })
+  const w = await s.getWindow(sess.sessionId, { seenAt: all[30].ts })
+  assert.equal(w.messages[0].id, all[31].id, 'the divider lands on the page the guest opens')
+  assert.equal(w.hasMore, true)
+
+  // Unread already inside the normal window: no stretch.
+  const w2 = await s.getWindow(sess.sessionId, { seenAt: all[95].ts })
+  assert.equal(w2.messages.length, WINDOW)
+
+  // A very stale thread is capped at WINDOW_MAX rather than sent whole.
+  const big = await s.createSession('old', 'Old', 1000)
+  await fillThread(s, big.sessionId, WINDOW_MAX + 50, { from: () => 'admin' })
+  const w3 = await s.getWindow(big.sessionId, { seenAt: 0 })
+  assert.equal(w3.messages.length, WINDOW_MAX)
+  assert.equal(w3.hasMore, true)
+})
+
+test('getOlder pages back by WINDOW, reaches a target with until, and treats unknown ids as empty', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('pat', 'Pat', 1000)
+  const all = await fillThread(s, sess.sessionId, WINDOW * 2 + 5)
+  const w = await s.getWindow(sess.sessionId)
+
+  const p1 = await s.getOlder(sess.sessionId, w.messages[0].id)
+  assert.deepEqual(p1.messages.map((m) => m.id), all.slice(5, 5 + WINDOW).map((m) => m.id))
+  assert.equal(p1.hasMore, true)
+  const p2 = await s.getOlder(sess.sessionId, p1.messages[0].id)
+  assert.deepEqual(p2.messages.map((m) => m.id), all.slice(0, 5).map((m) => m.id))
+  assert.equal(p2.hasMore, false)
+
+  // until: everything from the target up to `before`, in one page.
+  const jump = await s.getOlder(sess.sessionId, w.messages[0].id, all[2].id)
+  assert.deepEqual(jump.messages.map((m) => m.id), all.slice(2, 5 + WINDOW).map((m) => m.id))
+  assert.equal(jump.hasMore, true)
+
+  assert.deepEqual(await s.getOlder(sess.sessionId, 'nope'), { messages: [], hasMore: false })
+  const gone = await s.getOlder(sess.sessionId, w.messages[0].id, 'nope')
+  assert.deepEqual(gone.messages, [])
+  assert.equal(gone.hasMore, true, 'an unknown until still reports honestly that older pages exist')
+})
+
+test('end-to-end: a guest opens on a window, pages back, and cannot page another thread', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'pager')
+    const other = await guestAuth(base, 'bystander')
+    // Fill pager's thread over the real socket, then reconnect to get history.
+    const first = await wsWatch(base, g.token)
+    for (let i = 0; i < WINDOW + 10; i++) first.ws.send(JSON.stringify({ type: 'send', text: `p${i}` }))
+    const bys = await wsWatch(base, other.token)
+    bys.ws.send(JSON.stringify({ type: 'send', text: 'not yours' }))
+    await settle()
+    const bysMsg = bys.last('message').message
+    first.ws.close()
+
+    const guest = await wsWatch(base, g.token)
+    await settle()
+    const h = guest.last('history')
+    assert.equal(h.messages.length, WINDOW)
+    assert.equal(h.hasMore, true)
+    assert.equal(h.messages[0].text, 'p10')
+
+    guest.ws.send(JSON.stringify({ type: 'older', before: h.messages[0].id }))
+    await settle()
+    const older = guest.last('older')
+    assert.equal(older.sessionId, g.sessionId)
+    assert.deepEqual(older.messages.map((m) => m.text), Array.from({ length: 10 }, (_, i) => `p${i}`))
+    assert.equal(older.hasMore, false)
+
+    // Aiming at the bystander's thread: it is not one of hers, so nothing comes
+    // back at all. And the bystander's message id is simply not found in her own.
+    const olderCount = () => guest.seen.filter((f) => f.type === 'older').length
+    const n = olderCount()
+    guest.ws.send(JSON.stringify({ type: 'older', sessionId: other.sessionId, before: bysMsg.id }))
+    await settle()
+    assert.equal(olderCount(), n, 'a thread that is not hers answers nothing')
+    guest.ws.send(JSON.stringify({ type: 'older', before: bysMsg.id }))
+    await settle()
+    const probe = guest.last('older')
+    assert.equal(probe.sessionId, g.sessionId)
+    assert.deepEqual(probe.messages, [])
+    assert.equal(probe.hasMore, false)
+
+    // The admin, as hub, can page any thread by naming it.
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    const ah = admin.last('history')
+    assert.equal(ah.messages.length, WINDOW)
+    assert.equal(ah.hasMore, true)
+    admin.ws.send(JSON.stringify({ type: 'older', sessionId: g.sessionId, before: ah.messages[0].id, until: older.messages[3].id }))
+    await settle()
+    assert.deepEqual(admin.last('older').messages.map((m) => m.text), ['p3', 'p4', 'p5', 'p6', 'p7', 'p8', 'p9'])
+    guest.ws.close(); bys.ws.close(); admin.ws.close()
+  })
+})
+
+test('end-to-end: a reaction or a removal pushes one updated message, never the thread again', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'reactor')
+    const a = await adminAuth(base)
+    const guest = await wsWatch(base, g.token)
+    const admin = await wsWatch(base, a.token)
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+
+    // A real upload, so the attachment resolves to bytes on disk.
+    const png = await sharp({ create: { width: 30, height: 20, channels: 3, background: '#f00' } }).png().toBuffer()
+    const up = await fetch(base + '/api/upload', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${g.token}`, 'content-type': 'image/png', 'x-filename': 'red.png' },
+      body: png,
+    }).then((r) => r.json())
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'look', attachments: [up.meta] }))
+    await settle()
+    const sent = guest.last('message').message
+    const attachId = sent.attachments[0].id
+    if (typeof BlobStore.prototype.dims === 'function') {
+      await settle() // dims may be computed off the upload path
+      // Live broadcast carried dims if they were ready; a fresh window always does.
+      admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+      await settle()
+      const ref = admin.last('history').messages.find((m) => m.id === sent.id).attachments[0]
+      assert.equal(ref.w, 30)
+      assert.equal(ref.h, 20)
+    }
+
+    const historiesBefore = { g: guest.seen.filter((f) => f.type === 'history').length, a: admin.seen.filter((f) => f.type === 'history').length }
+
+    guest.ws.send(JSON.stringify({ type: 'react', messageId: sent.id, emoji: '👍' }))
+    await settle()
+    for (const side of [guest, admin]) {
+      const u = side.last('update')
+      assert.equal(u.sessionId, g.sessionId)
+      assert.equal(u.message.id, sent.id)
+      assert.deepEqual(u.message.reactions, { guest: '👍' })
+    }
+
+    admin.ws.send(JSON.stringify({ type: 'archive-attachment', sessionId: g.sessionId, attachId }))
+    await settle()
+    for (const side of [guest, admin]) {
+      const u = side.last('update')
+      assert.equal(u.message.id, sent.id)
+      assert.equal(u.message.attachments[0].archived, true)
+      assert.deepEqual(u.message.reactions, { guest: '👍' }, 'the update is the fully folded message')
+    }
+
+    assert.equal(guest.seen.filter((f) => f.type === 'history').length, historiesBefore.g, 'no history re-push to the guest')
+    assert.equal(admin.seen.filter((f) => f.type === 'history').length, historiesBefore.a, 'no history re-push to the admin')
+    guest.ws.close(); admin.ws.close()
+  })
+})
+// --- end agent B block -------------------------------------------------------
