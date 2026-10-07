@@ -45,7 +45,10 @@ export function MessageBubble({
           <ReactionBar
             reactions={m.reactions}
             self={self}
-            onReact={(emoji) => onReact(m.id, emoji)}
+            // Wrapping it unconditionally would hand ReactionBar a truthy closure
+            // even when there is no handler behind it, which is how an archived
+            // thread ended up drawing a ⊕ that threw on tap.
+            onReact={onReact && ((emoji) => onReact(m.id, emoji))}
           />
           {onReply && (
             <IconAction onClick={() => onReply(m)} label="Reply to this message">

@@ -70,8 +70,10 @@ npm run codes
   you still resume the same conversation each time. Presence counts as activity:
   authenticating or connecting a socket advances the 60-min clock, so a thread
   you're sitting in quietly doesn't age out from under you. "New session" starts
-  fresh and archives the previous one, so a nickname always has exactly one live
-  thread.
+  fresh and archives the previous one, so a nickname normally has exactly one
+  live thread - the one exception is a thread the admin restored by hand, which
+  survives (see [Archive & restore](#archive--restore)). Either way the guest
+  only ever resumes the newest one and is shown no choice.
 - **Storage**: `MessageStore` interface, backed by append-only JSONL per session
   (`store.js`). Swap for SQLite later without touching callers. "Delete" is
   wired as `archive()` (retains data, hides from listings).
@@ -90,8 +92,105 @@ The admin **Archive chat** button removes a thread from both sides (it vanishes
 from your inbox and, if the guest is connected, they're dropped back to the job
 board). Archiving **retains the data on disk** - it is not deleted.
 
-Restore is intentionally command-line only (no UI), run on the Pi against the
-same `DATA_DIR`:
+Restore is the other half, and it does two jobs: it brings a thread back into your
+inbox, and it hands that conversation to the guest to read. Archive undoes both.
+
+### The history panel
+
+Past conversations live behind **three taps on the `·`** in the thread header -
+the same gesture as the footer dot on the job board. It opens everything one
+person has ever had, live and archived together, newest first. It is scoped to
+that person: the server derives who they are from the open thread's sessionId, so
+no nickname travels for the lookup and there is no global list of everybody.
+
+A labelled "History" button was the first version and it was the one control in
+the overlay that said out loud what the app is for - everything else in that
+header reads as ordinary chat furniture. The overlay is already behind a
+passcode; the dot is for the phone that is already unlocked and in someone else's
+hand.
+
+A row is identified the way a human remembers a conversation, not by its uuid:
+
+```
+Yesterday                      ARCHIVED        [ Restore ]
+9:12 PM - 10:40 PM · 24 messages
+Kim: ok talk tomorrow
+```
+
+The day, the span it ran, how many messages, and the last thing said. Two
+conversations on the same afternoon are told apart by the span, which is exactly
+what the CLI's single last-activity stamp cannot do. The sessionId travels in the
+payload as the handle for open/restore/archive and is never drawn.
+
+Each row carries the one action its state allows: **Restore** on an archived
+thread, **Archive** on a live one. Tapping the row body opens that thread to
+read.
+
+### Opening an archived thread
+
+You can read one, and only read it. There is no composer, no ⊕ reaction button
+and no 🗑 on attachments, and the server refuses `send`, `react`,
+`archive-attachment` and `curated` on an archived session regardless of what a
+client asks for. Reactions already on the messages still render - they are part
+of the transcript. Reading also moves no clocks: `markAdminSeen` no-ops on an
+archived thread, so the guest never learns you went looking.
+
+### What restoring changes
+
+Restore stamps the session `restoredAt`, and that stamp does three things:
+
+- **It shares the conversation with the other person.** A restored, un-archived
+  thread is one the guest can read - see [What the guest sees](#what-the-guest-sees).
+  This is the only admin action that deliberately shows up on her screen, so the
+  panel says so on the row and in its header before you press anything.
+- **The guest's next "new session" does not archive it.** The supersede loop skips
+  restored threads, so only the un-restored live thread is retired. A deliberate
+  act outranks an automatic one - otherwise an ordinary sign-in would silently
+  undo your restore. This is why one nickname can legitimately hold two live
+  threads, and the admin inbox marks the restored one.
+- **Nothing that predates the restore counts as new activity.** An old unread
+  message does not make the thread resumable again (the guest finished that
+  conversation; she should not be handed it back), and it does not light the
+  search or briefcase icon on the cover job board. Without that last rule,
+  reading history would turn a signal green for every stranger who loads the job
+  board.
+
+Send a message in a restored thread and the last two lift: it behaves like any
+other thread from then on. Archiving it again clears the stamp entirely, which
+also un-shares it.
+
+None of this touches the 60-minute window, so a restore inside the hour is an
+undo: an archive you didn't mean hands the thread straight back.
+
+### What the guest sees
+
+Her side is amnesiac by default. She resumes one thread and every older
+conversation is invisible to her, which is most of the deniability story - and
+also means she cannot answer something said last Tuesday. Restore is how you hand
+one back.
+
+An unlocked conversation appears **in her own chat, above today's messages, in
+the same scroll**, separated by a heading with the day it happened (the time span
+too, when two of them fall on the same day). Not a second screen and not a
+history list: one timeline, oldest first. If she is sitting in the chat when you
+restore it, it turns up while she watches; **Archive** takes it back off the same
+way.
+
+Old messages are read-only in place. No ⊕ and no 🗑 - but she can **quote** any
+of them, and that reply lands in **today's** thread with the quote attached.
+Tapping the quote scrolls up to the original, which is already on the page.
+
+So every guest write still goes to exactly one thread, which is what keeps
+one-live-thread, the unread clocks, and the cover-site signals honest. The
+widening is only on the read side: the server builds the list of threads a reply
+may quote from her own token, so it can never be pointed at anyone else's
+conversation. Reading unlocked history moves no clock on the thread being read and
+lights nothing on the job board.
+
+### The CLI, still there
+
+Useful when you'd rather not open the overlay at all, and as the fallback if the
+UI won't load. Run on the Pi against the same `DATA_DIR`:
 
 ```bash
 cd server
@@ -100,8 +199,9 @@ npm run chats show <sessionId>    # print an archived chat's messages
 npm run chats restore <sessionId> # un-archive: chat returns to the inbox
 ```
 
-After `restore`, restart the server so the running process reloads metadata
-from disk.
+`npm run chats restore` writes straight to disk behind the running process, so
+restart the server afterwards to make it reload metadata. Restoring from the
+panel needs no restart.
 
 ## Composing, replying, copying
 
@@ -359,20 +459,31 @@ alive, or a signal raised, by tapping an emoji.
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
                         # 60-min window, blob guard + dedup, attachment/reaction
                         # tombstone fold, gif catalogue fold, curated scoping,
-                        # reply quote snapshots
+                        # reply quote snapshots, restore/supersede + history rows,
+                        # unlocked history on the guest side
 ```
 
 The curated scoping and reply tests drive the real server over real WebSockets,
 because what a caller may see or quote depends on their token, not on any one
 module. The quote tests are there to pin the two things a unit test of `store.js`
 alone would miss: that the snapshot comes from the stored record rather than the
-sender's payload, and that a guest cannot quote a message in another thread.
+sender's payload, and that a guest cannot quote a message in another thread. The
+unlocked-history tests are two sockets at once for the same reason: unlocking is
+an admin gesture on a session the guest is not sitting in, so what has to be
+checked is what arrives on the socket that did not ask.
 
 What the server can't check is layout, so the UI side is verified in a browser at
 320px and 390px portrait: the composer fits with nothing clipped, a reply
 round-trips with its quote, tapping a quote jumps and flashes, a photo opens full
 screen with curated off, and copy works on a non-secure origin (the
-`execCommand` path, which is the one the Pi actually uses). The keyboard
+`execCommand` path, which is the one the Pi actually uses). The history panel and
+the guest timeline were walked the same way, two pages side by side - three taps
+on the dot opens the panel and one tap opens nothing, an unlocked conversation
+appears above today's while the guest is looking at it, an old bubble offers reply
+but no reaction, and quoting one puts the reply in today's thread. Two real
+defects came out of that pass and neither would have shown up in Node: an archived
+thread still drawing a ⊕ that would throw on tap, and Restore leaving the panel
+open over the very thread it had just opened. The keyboard
 behaviour is checked the same way, by shrinking `visualViewport` the way iOS does
 and firing its `resize`: the chat ends where the keyboard starts, the send button
 is above it, nothing but chat colour is behind it, the field keeps focus through a

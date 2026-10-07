@@ -8,7 +8,7 @@ import crypto from 'node:crypto'
 import { promises as fs, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
-import { FileStore, REACTIONS } from './store.js'
+import { FileStore, REACTIONS, countsAsNew } from './store.js'
 import { BlobStore, TooLarge, BadType } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, toWire } from './lamps.js'
@@ -192,22 +192,120 @@ async function contribute(attachments, by, set, now) {
   return created
 }
 
+// One history row per session for a nickname, live and archived together, for
+// the admin's history panel. Each row carries a summary, which means reading the
+// transcript - so this runs when the panel opens, scoped to one person, and
+// never on a hot path.
+async function historyRows(guest) {
+  const rows = []
+  for (const m of store.listAllFor(guest)) {
+    rows.push({
+      sessionId: m.sessionId, // the handle for open/restore/archive; never rendered
+      nickname: m.nickname,
+      archived: !!m.archived,
+      restored: !!m.restoredAt,
+      createdAt: m.createdAt,
+      lastActivityAt: m.lastActivityAt,
+      ...(await store.sessionSummary(m.sessionId)),
+    })
+  }
+  return rows
+}
+
+// Everything a guest's `history` payload carries, in one place.
+//
+// It used to be assembled by hand at each of the five points that push history to
+// a guest, which was survivable while the payload was the thread and two flags.
+// `past` changed that: it has to ride EVERY history she is sent, and a react or an
+// attachment delete that quietly left it off would make her unlocked
+// conversations blink out of the scroll for no reason she could see.
+//
+// `seenAt` can be overridden because the connect path has a better answer than
+// meta does - the marker as it was BEFORE that connect advanced it, which is what
+// the unread divider is drawn from.
+async function guestHistory(sessionId, { seenAt } = {}) {
+  const meta = store.getMeta(sessionId)
+  // One segment per unlocked thread, oldest first, each with its own messages.
+  // Segments rather than one merged list: two conversations on the same day need
+  // two dividers, and read-only is a property of the thread, not the message.
+  const past = []
+  for (const m of store.unlockedFor(meta?.guest, sessionId)) {
+    const messages = await store.getSession(m.sessionId)
+    if (!messages.length) continue // a divider with nothing under it says nothing
+    past.push({
+      sessionId: m.sessionId,
+      firstTs: messages[0].ts,
+      lastTs: messages[messages.length - 1].ts,
+      messages,
+    })
+  }
+  return {
+    type: 'history',
+    sessionId,
+    messages: await store.getSession(sessionId),
+    seenAt: seenAt ?? meta?.guestSeenAt ?? 0,
+    past,
+    adminLastLoginAt: store.getAdminLastLoginAt(),
+    curatedActive: store.isCuratedActive(sessionId),
+  }
+}
+
+// Re-send history to every live thread one nickname has open, because what
+// changed is which OTHER threads she can see. Unlocking and re-locking are both
+// admin gestures on a session she is not sitting in, so the socket that needs the
+// news belongs to a different session id than the one that changed.
+//
+// Waiting for her next sign-in is the wrong moment for a conversation just handed
+// to her - and worse for one just taken away.
+async function pushUnlockedHistory(guest) {
+  if (!guest) return
+  for (const live of store.listSessions(guest)) {
+    const sockets = guestSockets.get(live.sessionId)
+    if (sockets?.size) sendTo(sockets, await guestHistory(live.sessionId))
+  }
+}
+
+// The sessions a guest's reply is allowed to quote from: her live thread first,
+// then the threads unlocked to her. Built here from the session bound to her
+// token, never from the payload, so widening the quote lookup cannot be pointed
+// at anyone else's conversation. The reply itself still lands in her live thread.
+function quotableFor(sessionId) {
+  const guest = store.getMeta(sessionId)?.guest
+  return [sessionId, ...store.unlockedFor(guest, sessionId).map((m) => m.sessionId)]
+}
+
+// Admin message types that write, and are therefore refused on an archived
+// thread. The history panel opens an archived thread to be read - 'open' and
+// 'history-list' are reads and are not in here. 'archive' is a write but must
+// stay allowed, or archiving an already-archived row would fail instead of being
+// the no-op it is.
+const ARCHIVED_REFUSES = new Set(['send', 'react', 'archive-attachment', 'curated'])
+
 wss.on('connection', (ws, req, auth) => {
   if (auth.role === 'admin') {
     adminSockets.add(ws)
     ws.on('close', () => adminSockets.delete(ws))
     ws.on('message', async (raw) => {
       const m = JSON.parse(raw)
+      // Reading an archived thread must not be able to turn into writing one.
+      // Guarded here rather than only in the UI because the client is not the
+      // thing being trusted, and because a write would bump lastActivityAt on a
+      // thread that is hidden from every listing.
+      if (ARCHIVED_REFUSES.has(m.type) && store.getMeta(m.sessionId)?.archived) return
       if (m.type === 'inbox') {
         ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
       } else if (m.type === 'open') {
         ws.openSessionId = m.sessionId // this socket is now watching this thread
-        await store.markAdminSeen(m.sessionId, Date.now())
+        await store.markAdminSeen(m.sessionId, Date.now()) // no-op if archived
         ws.send(JSON.stringify({
           type: 'history',
           sessionId: m.sessionId,
           messages: await store.getSession(m.sessionId),
           curatedActive: store.isCuratedActive(m.sessionId),
+          // So the client can swap the composer for a note. It could infer this
+          // from the thread's absence in the inbox, but inferring a read-only
+          // state from a missing row is the kind of thing that breaks quietly.
+          archived: !!store.getMeta(m.sessionId)?.archived,
         }))
       } else if (m.type === 'gifs') {
         ws.send(JSON.stringify(await gifPayload(setsFor('admin'))))
@@ -219,13 +317,7 @@ wss.on('connection', (ws, req, auth) => {
         // Ride the flag out on the payloads that already exist rather than
         // inventing an outbound type: the guest reads it off `history`, and the
         // admin's inbox rows carry it because it lives on session meta.
-        const messages = await store.getSession(m.sessionId)
-        const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
-        sendTo(guestSockets.get(m.sessionId), {
-          type: 'history', sessionId: m.sessionId, messages, seenAt,
-          adminLastLoginAt: store.getAdminLastLoginAt(),
-          curatedActive: store.isCuratedActive(m.sessionId),
-        })
+        sendTo(guestSockets.get(m.sessionId), await guestHistory(m.sessionId))
         sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() })
       } else if (m.type === 'send') {
         // A gifId is resolved server-side; anything unknown, retired, or
@@ -240,7 +332,7 @@ wss.on('connection', (ws, req, auth) => {
         // unresolvable id drops the QUOTE, not the message - losing what someone
         // typed because the message they answered went away is the worse
         // failure (same posture as getSession skipping one corrupt line).
-        const replyTo = await store.replySnapshot(m.sessionId, m.replyToId)
+        const replyTo = await store.replySnapshot([m.sessionId], m.replyToId)
         const rec = await store.append(m.sessionId, { from: 'admin', text: m.text, attachments, replyTo }, Date.now())
         // A guest sitting in the thread reads this the moment it lands, so the
         // search icon must not claim it is waiting for them.
@@ -257,20 +349,16 @@ wss.on('connection', (ws, req, auth) => {
         // then push fresh history so both sides re-render it as "removed".
         await store.archiveAttachment(m.sessionId, m.attachId, 'admin', Date.now())
         const messages = await store.getSession(m.sessionId)
-        const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
-        const curatedActive = store.isCuratedActive(m.sessionId)
-        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt, curatedActive })
-        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages, curatedActive })
+        sendTo(guestSockets.get(m.sessionId), await guestHistory(m.sessionId))
+        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages, curatedActive: store.isCuratedActive(m.sessionId) })
       } else if (m.type === 'react') {
         // Admin sends an explicit sessionId (it's the hub for every thread).
         // Reject anything outside the fixed six before touching the store.
         if (!REACTIONS.has(m.emoji)) return
         await store.reactToMessage(m.sessionId, m.messageId, 'admin', m.emoji, Date.now())
         const messages = await store.getSession(m.sessionId)
-        const seenAt = store.getMeta(m.sessionId)?.guestSeenAt ?? 0
-        const curatedActive = store.isCuratedActive(m.sessionId)
-        sendTo(guestSockets.get(m.sessionId), { type: 'history', sessionId: m.sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt(), curatedActive })
-        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages, curatedActive })
+        sendTo(guestSockets.get(m.sessionId), await guestHistory(m.sessionId))
+        sendTo(adminSockets, { type: 'history', sessionId: m.sessionId, messages, curatedActive: store.isCuratedActive(m.sessionId) })
       } else if (m.type === 'new') {
         // Admin starts a chat with a not-yet-present user by nickname. When that
         // person later auths with the same name, they resume this thread.
@@ -287,13 +375,42 @@ wss.on('connection', (ws, req, auth) => {
             curatedActive: store.isCuratedActive(sess.sessionId),
           }))
         }
+      } else if (m.type === 'history-list') {
+        // Scoped to the person whose thread is open. The guest is derived from
+        // the sessionId rather than taken from the client, so the panel can only
+        // be pointed at someone the admin is already looking at, and no nickname
+        // string has to travel for a lookup.
+        const guest = store.getMeta(m.sessionId)?.guest
+        if (!guest) return
+        ws.send(JSON.stringify({ type: 'history-list', guest, rows: await historyRows(guest) }))
+      } else if (m.type === 'restore') {
+        // Restoring is also how a thread gets shared: a restored, un-archived
+        // thread is one the guest can read (see store.unlockedFor), so this is the
+        // one admin action that deliberately shows up on the other person's
+        // screen. The panel row says so before you press it.
+        //
+        // The stamp countsAsNew reads is written here (see store.js), so sharing
+        // an old thread still lights nothing on the cover site.
+        if (!await store.unarchive(m.sessionId, Date.now())) return
+        const guest = store.getMeta(m.sessionId)?.guest
+        sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() })
+        if (guest) ws.send(JSON.stringify({ type: 'history-list', guest, rows: await historyRows(guest) }))
+        await pushUnlockedHistory(guest) // it appears in her scroll now, not on next sign-in
       } else if (m.type === 'archive') {
+        const guest = store.getMeta(m.sessionId)?.guest
         await store.archive(m.sessionId)
         // Kick the guest out of this thread on their side too, then close them.
         const guests = guestSockets.get(m.sessionId)
         sendTo(guests, { type: 'archived' })
         for (const g of guests || []) g.close()
         sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() })
+        // The panel may be open on this very list, and the row that just changed
+        // is one of its own.
+        if (guest) ws.send(JSON.stringify({ type: 'history-list', guest, rows: await historyRows(guest) }))
+        // Archive is also the lock: if this thread was unlocked to her, it has to
+        // leave the scroll she is looking at, not the one she opens tomorrow. Her
+        // live thread is a different session, so the close above does not cover it.
+        await pushUnlockedHistory(guest)
       }
     })
     ws.send(JSON.stringify({ type: 'inbox', sessions: store.listSessions() }))
@@ -315,10 +432,11 @@ wss.on('connection', (ws, req, auth) => {
         if (!ref) return
         attachments = [ref]
       }
-      // Scoped to the bound sessionId, so a replyToId belonging to another
-      // thread simply isn't found and the quote is dropped. m.sessionId, if
-      // present, is ignored - same rule as 'react' below.
-      const replyTo = await store.replySnapshot(sessionId, m.replyToId)
+      // Her live thread first, then the threads unlocked to her: she can answer
+      // something said last Tuesday, and the answer lands in today's thread with
+      // the quote attached. m.sessionId, if present, is ignored - the list comes
+      // from her token, same rule as 'react' below.
+      const replyTo = await store.replySnapshot(quotableFor(sessionId), m.replyToId)
       const rec = await store.append(sessionId, { from: 'guest', text: m.text, attachments, replyTo }, Date.now())
       // Only if the admin has THIS thread open - a connected admin looking at
       // someone else's thread has not seen this, and the briefcase should stay
@@ -339,12 +457,13 @@ wss.on('connection', (ws, req, auth) => {
       ws.send(JSON.stringify(await gifPayload(setsFor('guest', sessionId))))
     } else if (m.type === 'archive-attachment') {
       // Guest deletes an attachment in their own thread (any, either side's).
+      // `sessionId` is the bound one, so this can only ever reach her live
+      // thread - an attachment in an unlocked past thread is unreachable here by
+      // construction, which is what read-only means on her side.
       await store.archiveAttachment(sessionId, m.attachId, 'guest', Date.now())
       const messages = await store.getSession(sessionId)
-      const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
-      const curatedActive = store.isCuratedActive(sessionId)
-      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt(), curatedActive })
-      sendTo(adminSockets, { type: 'history', sessionId, messages, curatedActive })
+      sendTo(guestSockets.get(sessionId), await guestHistory(sessionId))
+      sendTo(adminSockets, { type: 'history', sessionId, messages, curatedActive: store.isCuratedActive(sessionId) })
     } else if (m.type === 'react') {
       // sessionId comes from the guest's own auth token (bound at connection),
       // NEVER from the client payload - a guest must not be able to react in
@@ -352,32 +471,26 @@ wss.on('connection', (ws, req, auth) => {
       if (!REACTIONS.has(m.emoji)) return
       await store.reactToMessage(sessionId, m.messageId, 'guest', m.emoji, Date.now())
       const messages = await store.getSession(sessionId)
-      const seenAt = store.getMeta(sessionId)?.guestSeenAt ?? 0
-      const curatedActive = store.isCuratedActive(sessionId)
-      sendTo(guestSockets.get(sessionId), { type: 'history', sessionId, messages, seenAt, adminLastLoginAt: store.getAdminLastLoginAt(), curatedActive })
-      sendTo(adminSockets, { type: 'history', sessionId, messages, curatedActive })
+      sendTo(guestSockets.get(sessionId), await guestHistory(sessionId))
+      sendTo(adminSockets, { type: 'history', sessionId, messages, curatedActive: store.isCuratedActive(sessionId) })
     }
     // Note the absence: there is no 'curated' case here. Activating the curated
     // set is the admin's, so a guest sending it falls off the end of this chain
     // and nothing happens - no metadata written, nothing broadcast.
   })
-  // Load history + the guest's prior "seen" marker (for the unread divider),
-  // advance the marker to now, and touch presence so the activity clock
-  // reflects "someone connected", not just "someone typed". adminLastLoginAt
-  // rides along on the same payload rather than a new message type - it's
-  // the admin's last LOGIN time, not derived from messages. curatedActive rides
-  // the same payload for the same reason: it's thread state, not a message, so
-  // it needs no outbound type of its own.
+  // Advance the guest's "seen" marker and touch presence so the activity clock
+  // reflects "someone connected", not just "someone typed" - then send her the
+  // thread, using the marker as it was BEFORE this connect so the unread divider
+  // still has something to point at. guestHistory carries the rest, including
+  // any past threads the admin has unlocked to her.
+  //
+  // Both clocks are the LIVE session's. Reading unlocked history moves nothing on
+  // the threads being read, which is why it cannot light a cover-site signal.
   Promise.all([
-    store.getSession(sessionId),
     store.markGuestSeen(sessionId, Date.now()),
     store.touch(sessionId, Date.now()),
-  ]).then(([messages, seenAt]) =>
-    ws.send(JSON.stringify({
-      type: 'history', sessionId, messages, seenAt,
-      adminLastLoginAt: store.getAdminLastLoginAt(),
-      curatedActive: store.isCuratedActive(sessionId),
-    })))
+  ]).then(async ([seenAt]) =>
+    ws.send(JSON.stringify(await guestHistory(sessionId, { seenAt }))))
 })
 
 // --- HTTP -------------------------------------------------------------------
@@ -498,6 +611,11 @@ const INDEX_FILE = path.join(UI_DIR, 'index.html')
 // last-seen marker, in a non-archived thread. Bit B: any non-archived thread
 // has guest messages newer than the admin's last-seen marker for it. Both are
 // global (nobody is authenticated at page load) and identical for everyone.
+//
+// countsAsNew is what keeps a restore off the cover site. A thread the admin
+// pulled out of history is live again, so it lands in this loop carrying an old
+// unread message - and without the guard, a stranger loading the job board would
+// watch an icon go green because the admin read something.
 function computeSignals() {
   let mailWaiting = false   // -> search icon
   let unopened = false      // -> briefcase icon
@@ -505,11 +623,11 @@ function computeSignals() {
     if (m.guest === SIGNAL_NICKNAME) {
       const lastAdmin = m.lastAdminMsgAt ?? 0
       const lastSeen = m.guestSeenAt ?? m.createdAt ?? 0
-      if (lastAdmin > lastSeen) mailWaiting = true
+      if (countsAsNew(m, lastAdmin) && lastAdmin > lastSeen) mailWaiting = true
     }
     const lastGuest = m.lastGuestMsgAt ?? 0
     const lastAdminSeen = m.adminSeenAt ?? 0
-    if (lastGuest > lastAdminSeen) unopened = true
+    if (countsAsNew(m, lastGuest) && lastGuest > lastAdminSeen) unopened = true
   }
   return { mailWaiting, unopened }
 }

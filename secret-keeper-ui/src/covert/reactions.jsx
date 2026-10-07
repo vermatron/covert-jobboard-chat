@@ -35,14 +35,20 @@ export function ReactionBar({ reactions, self, onReact }) {
           {emoji}
         </span>
       ))}
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        className="rounded-full px-1 text-xs leading-none text-white/45 hover:text-white/90"
-        aria-label="Add reaction"
-      >
-        ⊕
-      </button>
+      {/* No ⊕ without a handler. That is how a thread opened from the history
+          panel renders read-only: existing reactions still show as pills, and
+          there is no control that would write to an archived thread (the server
+          refuses one anyway - this is so nothing invites the tap). */}
+      {onReact && (
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          className="rounded-full px-1 text-xs leading-none text-white/45 hover:text-white/90"
+          aria-label="Add reaction"
+        >
+          ⊕
+        </button>
+      )}
       {open && (
         <>
           {/* Full-screen transparent backdrop closes the picker on outside tap,
