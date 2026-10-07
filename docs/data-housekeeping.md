@@ -19,7 +19,7 @@ It is for whoever runs the server (on the Pi or locally) and has a shell in the 
 
 | Command | Moves | Leaves in place |
 |---|---|---|
-| `npm run backup-media` | `png`, `jpg` and `webp` files in `data/blobs/` that no unarchived chat uses | every gif, anything in the gif catalogue, and any photo an unarchived chat references (including photos deleted with 🗑, which can still be restored) |
+| `npm run backup-media` | `png`, `jpg` and `webp` files in `data/blobs/` that no unarchived chat uses, plus each one's thumbnails in `data/blobs/thumbs/` | every gif, anything in the gif catalogue, and any photo an unarchived chat references (including photos deleted with 🗑, which can still be restored) |
 | `npm run backup-chats` | each archived chat's transcript (`<sessionId>.jsonl`) and its entry in `sessions.json` | unarchived chats |
 | `npm run backup-restore` | files from one or more backups back into `data/`, for everyone or only for the people you name | anything that already exists in `data/` |
 
@@ -68,12 +68,16 @@ The two backup commands are independent and can run in either order. `backup-med
    ```
 
    ```
-   Would move 2 file(s):
+   Would move 4 file(s):
      blobs/3f9a…c1.jpg  412k
-     blobs/b07e…9d.webp  88k
+     blobs/thumbs/3f9a…c1.sm.webp  6k
+     blobs/thumbs/3f9a…c1.md.webp  21k
+     blobs/thumbs/3f9a…c1.json  0k
 
    Kept in place: referenced 14, catalogued 3, gif 27, other 0
    ```
+
+   Each photo is listed with its thumbnails (`.sm.webp`, `.md.webp` and `.json` under `blobs/thumbs/`), which move with it. Restore brings them back together.
 
    `Kept in place` explains why everything else stays: `referenced` means an unarchived chat uses it, `catalogued` means the gif catalogue lists it, and `other` covers temporary uploads and files the command doesn't recognise.
 
@@ -142,9 +146,12 @@ npm run backup-restore -- --user=tt
 ```
 
 ```
-Restored 2 item(s) for tt:
+Restored 5 item(s) for tt:
   chat   4b057c1c-0796-4b9a-8f3b-8c29e31ebced  tt
-  media  blobs/bbbb…bb.jpg
+  media  blobs/f0ad…aa.png
+  media  blobs/thumbs/f0ad…aa.sm.webp
+  media  blobs/thumbs/f0ad…aa.md.webp
+  media  blobs/thumbs/f0ad…aa.json
 
 Restored chats come back archived - reopen one from the history panel. A restored-<time>.json log sits next to each moved.json used.
 ```
@@ -187,11 +194,12 @@ server/backups/
     sessions.before.json             # chats runs only
     restored-2026-10-07T16-16-52-541Z.json   # added by each restore that used this run
   media-2026-10-07T16-16-52-250Z/
-    files/blobs/bbbb….jpg
+    files/blobs/f0ad….png
+    files/blobs/thumbs/f0ad….sm.webp   # and .md.webp, .json
     moved.json
 ```
 
-A `moved.json` entry from a chats run looks like this. Media entries have the same `from`, `to` and `movedAt` fields, plus `blobId`, `size` and `mtime` instead of the session fields.
+A `moved.json` entry from a chats run looks like this. Media entries have the same `from`, `to` and `movedAt` fields, plus `blobId`, `size` and `mtime` instead of the session fields. Thumbnail entries also carry `"thumbnail": true`.
 
 ```json
 {
