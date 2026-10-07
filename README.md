@@ -455,7 +455,7 @@ alive, or a signal raised, by tapping an emoji.
 
 ## Housekeeping: moving things out of `server/data` (and back)
 
-Two tasks shrink `server/data` without deleting anything. Both move files into a backup folder and write a log of what went where, and a third task moves them back. Stop the server first: it keeps `sessions.json` in memory and would write moved chats straight back on its next save. The CLI refuses to run while something is listening on `PORT`, unless you pass `--force`.
+Two tasks shrink `server/data` without deleting anything. Both move files into a backup folder and write a log of what went where, and a third task moves them back. For a step-by-step guide with sample output, log format and troubleshooting, see [docs/data-housekeeping.md](docs/data-housekeeping.md). Stop the server first: it keeps `sessions.json` in memory and would write moved chats straight back on its next save. The CLI refuses to run while something is listening on `PORT`, unless you pass `--force`.
 
 ```bash
 cd server
