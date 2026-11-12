@@ -22,7 +22,7 @@ function DayDivider({ label }) {
 }
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
-// server session (previous ones are not loaded, per the 60-min rule).
+// server session (previous ones are not loaded, per the 1-day rule).
 export default function GuestChat({ session, setSession, onLock }) {
   // Older conversations the admin has handed back, oldest first. Each arrives
   // as a header (day, span, count) with no messages; she pages one in when she

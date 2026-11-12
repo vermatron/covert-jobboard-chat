@@ -62,13 +62,13 @@ npm run codes
     Client-side. Idle, blur, hidden tab, or close and the overlay shuts and the
     in-memory token is gone. You retype the passcode. This is the primary
     deniability control.
-  - **Session lifetime - 60 minutes** (`store.js`, `SIXTY_MIN`). Server-side.
+  - **Session lifetime - 1 day** (`store.js`, `RESUME_WINDOW`). Server-side.
     How long the server will hand your thread back when you re-auth with the
     same nickname. Unread admin messages extend it to 2 days.
 
   So the away timer can throw you back to the job board twenty times an hour and
   you still resume the same conversation each time. Presence counts as activity:
-  authenticating or connecting a socket advances the 60-min clock, so a thread
+  authenticating or connecting a socket advances the 1-day clock, so a thread
   you're sitting in quietly doesn't age out from under you. "New session" starts
   fresh and archives the previous one, so a nickname normally has exactly one
   live thread - the one exception is a thread the admin restored by hand, which
@@ -159,7 +159,7 @@ Send a message in a restored thread and the last two lift: it behaves like any
 other thread from then on. Archiving it again clears the stamp entirely, which
 also un-shares it.
 
-None of this touches the 60-minute window, so a restore inside the hour is an
+None of this touches the 1-day window, so a restore inside the window is an
 undo: an archive you didn't mean hands the thread straight back.
 
 ### What the guest sees
@@ -233,7 +233,7 @@ is flattened to a single line and capped at 140 characters when it's written, so
 the quote can never be longer than the reply. Cancelling a pending reply keeps
 your draft text; only the quote goes.
 
-Replies are ordinary messages in every other respect: they advance the 60-minute
+Replies are ordinary messages in every other respect: they advance the 1-day
 session clock, they raise the green icons, and they reload after a restart. A
 quote of a message that can't be resolved (an id from another thread, a corrupt
 record) is **dropped, and the message still sends** - losing the decoration beats
@@ -479,7 +479,7 @@ tombstones already use: nothing is ever rewritten, and a malformed, orphaned,
 or outright corrupt record is skipped - message text and attachments always
 render regardless.
 
-A reaction is deliberately **not** a message. It doesn't advance the 60-minute
+A reaction is deliberately **not** a message. It doesn't advance the 1-day
 session clock and doesn't flip the green icons, so a stale thread can't be kept
 alive, or a signal raised, by tapping an emoji.
 
@@ -507,7 +507,7 @@ npm run backup-chats -- --to=/mnt/usb/bk     # backup root (default $BACKUP_DIR 
 
 ```bash
 cd server && npm test   # store ordering/archive, code determinism, rate limit,
-                        # 60-min window, blob guard + dedup, attachment/reaction
+                        # 1-day window, blob guard + dedup, attachment/reaction
                         # tombstone fold, gif catalogue fold, curated scoping,
                         # reply quote snapshots, restore/supersede + history rows,
                         # unlocked history on the guest side

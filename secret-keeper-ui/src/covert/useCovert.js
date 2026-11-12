@@ -11,7 +11,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 // This is the AUTH lifetime, not the SESSION lifetime - the two are unrelated
 // clocks. Here: 2 minutes, enforced client-side, and its effect is the overlay
 // closing so you retype the passcode. Separately, store.js on the server keeps
-// a thread resumable by nickname for 60 minutes. A guest can be locked out to
+// a thread resumable by nickname for 1 day. A guest can be locked out to
 // the homepage many times an hour and still resume the same thread each time.
 const IDLE_MS = 2 * 60 * 1000
 const AWAY_MS = 2 * 60 * 1000

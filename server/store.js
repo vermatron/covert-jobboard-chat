@@ -20,7 +20,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 
-const SIXTY_MIN = 60 * 60 * 1000
+const RESUME_WINDOW = 24 * 60 * 60 * 1000 // idle threads stay resumable this long
 const TWO_DAYS = 2 * 24 * 60 * 60 * 1000 // unread threads stay resumable this long
 
 // Reserved key for admin presence state inside the flat sessionId -> meta
@@ -169,14 +169,14 @@ export class FileStore {
     return this.meta[ADMIN_KEY]?.adminLastLoginAt ?? null
   }
 
-  // A session is resumable if it's within the normal 60-min window, OR it has
+  // A session is resumable if it's within the normal 1-day window, OR it has
   // unread admin messages (an admin message newer than the guest last saw) and
-  // is still within 2 days — so unread chats don't vanish after an hour.
+  // is still within 2 days — so unread chats don't vanish after a day.
   _resumable(m, now) {
     if (m.archived) return false
     // Restore does not touch this window: undo an accidental archive inside the
-    // hour and the thread is handed straight back, which is what undo means.
-    if (now - m.lastActivityAt < SIXTY_MIN) return true
+    // window and the thread is handed straight back, which is what undo means.
+    if (now - m.lastActivityAt < RESUME_WINDOW) return true
     // It does gate the fallback, via countsAsNew - see the comment there.
     const lastAdmin = m.lastAdminMsgAt ?? 0
     const hasUnread = countsAsNew(m, lastAdmin) && lastAdmin > (m.guestSeenAt ?? m.createdAt)
@@ -593,4 +593,4 @@ export class FileStore {
   }
 }
 
-export { SIXTY_MIN }
+export { RESUME_WINDOW }

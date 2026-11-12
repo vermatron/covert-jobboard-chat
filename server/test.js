@@ -1,5 +1,5 @@
 // Self-checks for the non-trivial logic: store ordering/archive, code
-// determinism, rate limiting, the 60-min session window, and the gif
+// determinism, rate limiting, the 1-day session window, and the gif
 // catalogue's fold plus its set scoping.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -10,13 +10,15 @@ import crypto from 'node:crypto'
 import { Readable } from 'node:stream'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { FileStore, SIXTY_MIN, REACTIONS, REPLY_EXCERPT_MAX } from './store.js'
+import { FileStore, RESUME_WINDOW, REACTIONS, REPLY_EXCERPT_MAX } from './store.js'
 import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, BLUE, PINK } from './lamps.js'
 import { computeCode, RateLimiter } from './auth.js'
 import { runBackup, runRestore, BackupError } from './backup.js'
 import sharp from 'sharp'
+
+const HOUR = 60 * 60 * 1000
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -101,12 +103,12 @@ test('archive hides from listSessions but retains data; unarchive restores', asy
   assert.equal(s.listArchived().length, 0)
 })
 
-test('activeSessionFor respects the 60-min window', async () => {
+test('activeSessionFor respects the 1-day window', async () => {
   const s = await tmpStore()
   const t0 = 1_000_000
   const sess = await s.createSession('kim', 'Kim', t0)
   assert.equal(s.activeSessionFor('kim', t0 + 1000)?.sessionId, sess.sessionId)
-  assert.equal(s.activeSessionFor('kim', t0 + SIXTY_MIN + 1), null) // aged out
+  assert.equal(s.activeSessionFor('kim', t0 + RESUME_WINDOW + 1), null) // aged out
 })
 
 test('unread admin messages keep a session resumable up to 2 days for a guest who never reconnects', async () => {
@@ -114,14 +116,14 @@ test('unread admin messages keep a session resumable up to 2 days for a guest wh
   const t0 = 1_000_000
   const sess = await s.createSession('leo', 'Leo', t0)
   const id = sess.sessionId
-  // No unread + past 60 min => not resumable (normal rule).
-  assert.equal(s.activeSessionFor('leo', t0 + SIXTY_MIN + 1), null)
+  // No unread + past the window => not resumable (normal rule).
+  assert.equal(s.activeSessionFor('leo', t0 + RESUME_WINDOW + 1), null)
   // Admin messages after the guest's seen mark => unread.
   await s.append(id, { from: 'admin', text: 'you around?' }, t0 + 10)
-  const twoHrs = t0 + 2 * SIXTY_MIN
-  assert.equal(s.activeSessionFor('leo', twoHrs)?.sessionId, id) // still resumable past 60 min
+  const pastWindow = t0 + RESUME_WINDOW + HOUR
+  assert.equal(s.activeSessionFor('leo', pastWindow)?.sessionId, id) // still resumable past the window
   // ...but not forever: past 2 days it finally drops.
-  assert.equal(s.activeSessionFor('leo', t0 + 10 + 2 * 24 * SIXTY_MIN + 1), null)
+  assert.equal(s.activeSessionFor('leo', t0 + 10 + 2 * 24 * HOUR + 1), null)
 })
 
 test('reconnecting to read the unread message disarms the fallback that "read" it - presence must carry the session from there, not the fallback', async () => {
@@ -145,19 +147,19 @@ test('reconnecting to read the unread message disarms the fallback that "read" i
   await s.touch(id, reconnectAt)         // Part 2's fix: presence refreshes lastActivityAt too
 
   // The unread flag is gone - if presence weren't tracked, this session would
-  // have nothing left keeping it alive past 60 min of the ORIGINAL message.
+  // have nothing left keeping it alive past the window of the ORIGINAL message.
   const m = s.getMeta(id)
   assert.ok(m.guestSeenAt >= m.lastAdminMsgAt) // fallback disarmed by the reconnect
 
-  // Still within 60 min of the reconnect (not the original message) -> the
+  // Still within the window of the reconnect (not the original message) -> the
   // PRIMARY window carries it, driven by touch(), not the disarmed fallback.
-  assert.equal(s.activeSessionFor('leo', reconnectAt + SIXTY_MIN - 1000)?.sessionId, id)
+  assert.equal(s.activeSessionFor('leo', reconnectAt + RESUME_WINDOW - 1000)?.sessionId, id)
 })
 
-test('presence through a quiet stretch keeps the SAME session resumable past 60 min', async () => {
+test('presence through a quiet stretch keeps the SAME session resumable past the window', async () => {
   // Regression test for the actual bug: an away-timer-driven guest reconnects
   // often without typing. touch() must keep lastActivityAt fresh so the
-  // primary 60-min window never closes while someone is actually there.
+  // primary 1-day window never closes while someone is actually there.
   //
   // Each reconnect in production also calls markGuestSeen (it's the same WS
   // connect handler), which - once the guest's seen marker passes the admin's
@@ -172,20 +174,20 @@ test('presence through a quiet stretch keeps the SAME session resumable past 60 
   await s.append(id, { from: 'guest', text: 'hi' }, t0 + 60_000)
   await s.append(id, { from: 'admin', text: 'hey' }, t0 + 5 * 60_000) // lastActivityAt = t0+5min
 
-  // Simulate ~20 re-auths across more than an hour, none of them typing -
+  // Simulate re-auths across more than the whole window, none of them typing -
   // just the away timer forcing reconnects, each touching presence and
   // marking seen (as the guest WS connect handler does on every reconnect).
   let t = t0 + 5 * 60_000
-  for (let i = 0; i < 25; i++) {
-    t += 3 * 60_000 // every 3 minutes, like the 2-min away timer forcing re-auth
+  for (let i = 0; i < 26; i++) {
+    t += HOUR // any gap shorter than the window; production reconnects every few minutes
     await s.touch(id, t)
     await s.markGuestSeen(id, t)
   }
-  // t is now well past t0 + 5min + 75min, i.e. more than 60 min after the
+  // t is now t0 + 5min + 26h, i.e. more than the whole window after the
   // last TYPED message - the old bug would have aged this out long ago.
   // guestSeenAt is also now past lastAdminMsgAt, so the 2-day fallback is
   // disarmed too - only touch() driven presence can keep this resumable.
-  assert.ok(t - (t0 + 5 * 60_000) > SIXTY_MIN)
+  assert.ok(t - (t0 + 5 * 60_000) > RESUME_WINDOW)
   const m = s.getMeta(id)
   assert.ok(m.guestSeenAt >= m.lastAdminMsgAt) // fallback disarmed; not what's carrying this
   assert.equal(s.activeSessionFor('sam', t)?.sessionId, id) // same session, still resumable
@@ -214,9 +216,9 @@ test('a genuinely absent guest (no messages, no presence) still ages out', async
   const t0 = 1_000_000
   const sess = await s.createSession('nia', 'Nia', t0)
   // Nothing happens: no append, no touch, no markGuestSeen. touch() must not
-  // have made the window unconditionally longer than 60 minutes for an
+  // have made the window unconditionally longer than 1 day for an
   // actually-absent guest.
-  assert.equal(s.activeSessionFor('nia', t0 + SIXTY_MIN + 1), null)
+  assert.equal(s.activeSessionFor('nia', t0 + RESUME_WINDOW + 1), null)
   assert.notEqual(s.getMeta(sess.sessionId), null) // data retained, just not resumable
 })
 
@@ -631,16 +633,16 @@ test('reactions do not affect presence, unread signals, or session resumability'
   const before = s.getMeta(sess.sessionId)
   const [emoji1] = [...REACTIONS]
 
-  await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji1, t0 + SIXTY_MIN + 1000)
+  await s.reactToMessage(sess.sessionId, rec.id, 'admin', emoji1, t0 + RESUME_WINDOW + 1000)
 
   const after = s.getMeta(sess.sessionId)
   assert.equal(after.lastActivityAt, before.lastActivityAt) // unchanged - not presence
   assert.equal(after.lastGuestMsgAt, before.lastGuestMsgAt)
   assert.equal(after.lastAdminMsgAt, before.lastAdminMsgAt) // still undefined - reacting isn't sending
-  // The session has aged out of the 60-min window and has no unread admin
+  // The session has aged out of the 1-day window and has no unread admin
   // message (the admin only reacted, never sent), so it correctly reads as
   // not resumable - a reaction must not keep a dead session alive either.
-  assert.equal(s.activeSessionFor('finn', t0 + SIXTY_MIN + 1000), null)
+  assert.equal(s.activeSessionFor('finn', t0 + RESUME_WINDOW + 1000), null)
 })
 
 // --- gif catalogue ----------------------------------------------------------
@@ -780,7 +782,7 @@ test('activating curated is neither a message nor presence: no clock moves and n
   await s.markAdminSeen(sess.sessionId, t0 + 1500)
   const before = { ...s.getMeta(sess.sessionId) }
 
-  // Long after the 60-min window would have closed, so if this bumped the
+  // Long after the 1-day window would have closed, so if this bumped the
   // activity clock the session would wrongly read as resumable below.
   await s.setCuratedActive(sess.sessionId, true)
   await s.setCuratedActive(sess.sessionId, false)
@@ -795,7 +797,7 @@ test('activating curated is neither a message nor presence: no clock moves and n
   const msgs = await s.getSession(sess.sessionId)
   assert.equal(msgs.length, 1) // no synthetic "curated on" message in the transcript
   assert.equal(msgs[0].text, 'hi')
-  assert.equal(s.activeSessionFor('finn', t0 + SIXTY_MIN + 2000), null) // not kept alive
+  assert.equal(s.activeSessionFor('finn', t0 + RESUME_WINDOW + 2000), null) // not kept alive
 })
 
 test('blob id guard accepts sha256 and legacy UUID, refuses traversal, and an oversize upload leaves nothing behind', async () => {
@@ -1451,7 +1453,7 @@ async function openSegment(g, sessionId) {
 
 test('a new session archives the live thread and leaves a restored one alone', async () => {
   const s = await tmpStore()
-  const t = Date.now() - 5 * SIXTY_MIN
+  const t = Date.now() - 5 * HOUR
 
   const first = await s.createSession('kim', 'kim', t)
   await s.archive(first.sessionId)
@@ -1474,12 +1476,12 @@ test('a new session archives the live thread and leaves a restored one alone', a
 test('a restored thread does not become the guest\'s thread on the strength of an old unread', async () => {
   const s = await tmpStore()
   const now = Date.now()
-  const old = now - 3 * SIXTY_MIN
+  const old = now - RESUME_WINDOW - 3 * HOUR
 
   const sess = await s.createSession('kim', 'kim', old)
   await s.append(sess.sessionId, { from: 'admin', text: 'you there?' }, old + 1000)
   assert.equal(s.activeSessionFor('kim', now)?.sessionId, sess.sessionId,
-    'the 2-day unread fallback is what makes this resumable at 3 hours')
+    'the 2-day unread fallback is what makes this resumable past the window')
 
   await s.archive(sess.sessionId)
   await s.unarchive(sess.sessionId, now)
@@ -1491,7 +1493,7 @@ test('a restored thread does not become the guest\'s thread on the strength of a
     'speaking in a restored thread is what offers it back')
 })
 
-test('an archive undone inside the hour is resumable immediately', async () => {
+test('an archive undone inside the window is resumable immediately', async () => {
   const s = await tmpStore()
   const now = Date.now()
   const sess = await s.createSession('kim', 'kim', now - 10 * 60 * 1000)
@@ -1499,7 +1501,7 @@ test('an archive undone inside the hour is resumable immediately', async () => {
   await s.archive(sess.sessionId) // fat finger
   await s.unarchive(sess.sessionId, now)
   assert.equal(s.activeSessionFor('kim', now)?.sessionId, sess.sessionId,
-    'the 60-min window is untouched by restore, which is what undo has to mean')
+    'the 1-day window is untouched by restore, which is what undo has to mean')
 })
 
 test('archiving a restored thread drops the stamp, and restoring it again re-earns it', async () => {
@@ -1533,9 +1535,9 @@ test('listAllFor is one person\'s whole history, newest first; sessionSummary la
   const s = await tmpStore()
   const now = Date.now()
 
-  const older = await s.createSession('kim', 'kim', now - 2 * SIXTY_MIN)
-  await s.append(older.sessionId, { from: 'guest', text: 'first' }, now - 2 * SIXTY_MIN + 100)
-  await s.append(older.sessionId, { from: 'admin', text: 'ok talk tomorrow' }, now - 2 * SIXTY_MIN + 200)
+  const older = await s.createSession('kim', 'kim', now - 2 * HOUR)
+  await s.append(older.sessionId, { from: 'guest', text: 'first' }, now - 2 * HOUR + 100)
+  await s.append(older.sessionId, { from: 'admin', text: 'ok talk tomorrow' }, now - 2 * HOUR + 200)
   await s.archive(older.sessionId)
   const newer = await s.createSession('kim', 'kim', now)
   await s.createSession('sam', 'sam', now) // somebody else entirely
@@ -1546,8 +1548,8 @@ test('listAllFor is one person\'s whole history, newest first; sessionSummary la
 
   const summary = await s.sessionSummary(older.sessionId)
   assert.equal(summary.count, 2)
-  assert.equal(summary.firstTs, now - 2 * SIXTY_MIN + 100)
-  assert.equal(summary.lastTs, now - 2 * SIXTY_MIN + 200)
+  assert.equal(summary.firstTs, now - 2 * HOUR + 100)
+  assert.equal(summary.lastTs, now - 2 * HOUR + 200)
   assert.equal(summary.lastFrom, 'admin')
   assert.equal(summary.lastText, 'ok talk tomorrow')
   assert.equal(summary.lastMedia, false)
