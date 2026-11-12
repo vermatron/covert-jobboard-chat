@@ -1,4 +1,7 @@
-// Signal lamps: two shared on/off lights in the cover site's footer.
+// Signal lamps: two shared on/off lights in the cover site's footer, plus a
+// third shared bit that paints the header red (toggled by triple-tapping the
+// search button). All three are the same kind of thing - one global bit anyone
+// can flip - so they share this store, the endpoint and the log.
 //
 // Not chat, and deliberately not built on the chat machinery. A lamp carries
 // one bit, is global rather than per-thread, and is written by people who are
@@ -21,7 +24,8 @@ import path from 'node:path'
 
 export const BLUE = 'blue'
 export const PINK = 'pink'
-export const LAMPS = [BLUE, PINK]
+export const RED = 'red' // the header banner, not a footer dot
+export const LAMPS = [BLUE, PINK, RED]
 
 // Wire names. The browser says `c` and `d`; the server thinks `blue` and
 // `pink`. Same reflex as the `x-a` / `x-b` meta tags in index.js: nothing that
@@ -29,23 +33,27 @@ export const LAMPS = [BLUE, PINK]
 // intentionally boring to read here and meaningless to read in devtools.
 //
 // The letters line up with the meta tags the same state is injected as
-// (`x-c` -> blue, `x-d` -> pink), so there is one alphabet to remember, not two.
+// (`x-c` -> blue, `x-d` -> pink, `x-e` -> red), so there is one alphabet to
+// remember, not two.
 //
 // A Map, not an object literal, because the inbound key comes straight off the
 // wire: `{ c: BLUE }['__proto__']` hands back Object.prototype, which is truthy
 // and would sail past a `?? null` guard. A Map has no inherited keys to find.
-const WIRE_TO_LAMP = new Map([['c', BLUE], ['d', PINK]])
-const LAMP_TO_WIRE = { [BLUE]: 'c', [PINK]: 'd' }
+const WIRE_TO_LAMP = new Map([['c', BLUE], ['d', PINK], ['e', RED]])
+const LAMP_TO_WIRE = { [BLUE]: 'c', [PINK]: 'd', [RED]: 'e' }
 
-// null for anything that is not one of the two keys. Callers turn that into a
+// Every lamp off. Built from LAMPS so a new bit cannot be forgotten in one place.
+const allOff = () => Object.fromEntries(LAMPS.map((l) => [l, false]))
+
+// null for anything that is not one of the known keys. Callers turn that into a
 // 404 rather than a 400 - a bad key must look exactly like no feature.
 export function lampFromWire(k) {
   return WIRE_TO_LAMP.get(k) ?? null
 }
 
-// { blue, pink } -> { c, d }. The only shape that goes out over HTTP.
+// { blue, pink, red } -> { c, d, e }. The only shape that goes out over HTTP.
 export function toWire(state) {
-  return { [LAMP_TO_WIRE[BLUE]]: !!state[BLUE], [LAMP_TO_WIRE[PINK]]: !!state[PINK] }
+  return Object.fromEntries(LAMPS.map((l) => [LAMP_TO_WIRE[l], !!state[l]]))
 }
 
 export class LampStore {
@@ -53,7 +61,7 @@ export class LampStore {
     this.dir = dataDir
     this.statePath = path.join(dataDir, 'lamps.json')
     this.logPath = path.join(dataDir, 'lamps.jsonl')
-    this.state = null // { blue: bool, pink: bool }
+    this.state = null // { blue: bool, pink: bool, red: bool }
     // Same single in-process write queue as FileStore: one Node process, so
     // serializing here is enough and no file locking is needed.
     this.queue = Promise.resolve()
@@ -61,7 +69,7 @@ export class LampStore {
 
   async init() {
     await fs.mkdir(this.dir, { recursive: true })
-    this.state = (await this._readState()) ?? (await this._foldLog()) ?? { [BLUE]: false, [PINK]: false }
+    this.state = (await this._readState()) ?? (await this._foldLog()) ?? allOff()
     return this
   }
 
@@ -69,8 +77,9 @@ export class LampStore {
     try {
       const raw = JSON.parse(await fs.readFile(this.statePath, 'utf8'))
       // Coerce rather than trust: a hand-edited or half-written file yields
-      // booleans, never undefined, and never an extra lamp.
-      return { [BLUE]: raw[BLUE] === true, [PINK]: raw[PINK] === true }
+      // booleans, never undefined, and never an extra lamp. A file written
+      // before a lamp existed reads that lamp as off.
+      return Object.fromEntries(LAMPS.map((l) => [l, raw[l] === true]))
     } catch {
       return null
     }
@@ -87,7 +96,7 @@ export class LampStore {
     } catch {
       return null
     }
-    const state = { [BLUE]: false, [PINK]: false }
+    const state = allOff()
     for (const line of raw.split('\n')) {
       if (!line) continue
       // One unreadable row costs that row, not the fold - same fail-safe

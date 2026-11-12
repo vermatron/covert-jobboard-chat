@@ -3,9 +3,16 @@ import { BriefcaseIcon, MagnifyingGlassIcon, BellIcon, UserCircleIcon } from '@h
 import { MagnifyingGlassIcon as MagnifyingGlassSolid } from '@heroicons/react/24/solid'
 import LampRow from './Lamps'
 import { readSignal } from './signals'
+import { usePrefs } from './prefs'
+// The gesture only - nothing chat-related comes with it.
+import { useTripleTap } from '../covert/tripleTap'
 
 // Job-board cover shell. The footer copyright "·" is the hidden 3-click trigger
 // (onSecret). Nothing here references a chat.
+//
+// Triple-tapping the search button paints the header red for everyone, and it
+// stays red until somebody triple-taps it again. The bit is shared and stored on
+// the server alongside the footer lamps (see prefs.js and server/lamps.js).
 
 // Read the two opaque signal bits the server injected into index.html at
 // serve time, once at module load. No fetch, no timer, no re-check - the page
@@ -20,6 +27,9 @@ const unopened = readSignal('x-b')     // briefcase icon
 
 export default function Layout({ children, onSecret }) {
   const location = useLocation()
+  const [prefs, togglePref] = usePrefs()
+  const red = prefs.red
+  const onSearch = useTripleTap(() => togglePref('red'))
   const nav = [
     { path: '/', label: 'Jobs' },
     { path: '/', label: 'Companies' },
@@ -29,16 +39,21 @@ export default function Layout({ children, onSecret }) {
 
   return (
     <div className="min-h-screen flex flex-col bg-alibaba-gray-50">
-      <header className="bg-white shadow-sm sticky top-0 z-30">
+      <header className={`${red ? 'bg-red-600' : 'bg-white'} shadow-sm sticky top-0 z-30 transition-colors duration-500`}>
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex justify-between items-center py-3">
             <Link to="/" className="flex items-center space-x-2">
-              <BriefcaseIcon className={`w-7 h-7 ${unopened ? 'text-green-600' : 'text-alibaba-orange'}`} />
-              <span className="text-2xl font-bold text-alibaba-gray-800">Rolefinder</span>
+              {/* On red, the orange brand mark would vanish, so it goes white; the
+                  green signal goes a lighter green so it still reads. */}
+              <BriefcaseIcon className={`w-7 h-7 ${
+                unopened ? (red ? 'text-green-300' : 'text-green-600') : (red ? 'text-white' : 'text-alibaba-orange')
+              }`} />
+              <span className={`text-2xl font-bold ${red ? 'text-white' : 'text-alibaba-gray-800'}`}>Rolefinder</span>
             </Link>
             <nav className="hidden md:flex space-x-1">
               {nav.map((l, i) => (
-                <Link key={i} to={l.path} className="px-4 py-2 rounded-lg text-sm font-medium text-alibaba-gray-700 hover:bg-alibaba-gray-100">
+                <Link key={i} to={l.path} className={`px-4 py-2 rounded-lg text-sm font-medium ${
+                  red ? 'text-white hover:bg-red-700' : 'text-alibaba-gray-700 hover:bg-alibaba-gray-100'}`}>
                   {l.label}
                 </Link>
               ))}
@@ -47,21 +62,26 @@ export default function Layout({ children, onSecret }) {
               {/* Signalling state fills the whole button green with a solid
                   glyph. A recolored outline icon was too thin to notice at a
                   glance, which defeats the point - it has to read from across
-                  a room, without becoming a control that does anything. Still
-                  no onClick, title, or tooltip: this is paint only, and a
-                  filled search button is ordinary job-board furniture. */}
+                  a room. No title or tooltip: a filled search button is
+                  ordinary job-board furniture. Its only behaviour is hidden:
+                  three quick taps toggle the shared red header. A single tap
+                  does nothing, as before. */}
               <button
-                className={mailWaiting
-                  ? 'p-2 rounded-lg bg-green-600 hover:bg-green-700'
-                  : 'p-2 rounded-lg hover:bg-alibaba-gray-100'}
+                type="button"
+                onClick={onSearch}
+                className={`p-2 rounded-lg touch-manipulation ${mailWaiting
+                  ? 'bg-green-600 hover:bg-green-700'
+                  : red ? 'hover:bg-red-700' : 'hover:bg-alibaba-gray-100'}`}
               >
                 {mailWaiting
                   ? <MagnifyingGlassSolid className="w-5 h-5 text-white" />
-                  : <MagnifyingGlassIcon className="w-5 h-5 text-alibaba-gray-600" />}
+                  : <MagnifyingGlassIcon className={`w-5 h-5 ${red ? 'text-white' : 'text-alibaba-gray-600'}`} />}
               </button>
-              <button className="p-2 hover:bg-alibaba-gray-100 rounded-lg"><BellIcon className="w-5 h-5 text-alibaba-gray-600" /></button>
+              <button className={`p-2 rounded-lg ${red ? 'hover:bg-red-700' : 'hover:bg-alibaba-gray-100'}`}>
+                <BellIcon className={`w-5 h-5 ${red ? 'text-white' : 'text-alibaba-gray-600'}`} />
+              </button>
               <button className="hidden sm:block btn-primary py-2 px-4 text-sm">Sign in</button>
-              <UserCircleIcon className="w-8 h-8 text-alibaba-gray-400 sm:hidden" />
+              <UserCircleIcon className={`w-8 h-8 sm:hidden ${red ? 'text-red-200' : 'text-alibaba-gray-400'}`} />
             </div>
           </div>
         </div>
@@ -88,7 +108,7 @@ export default function Layout({ children, onSecret }) {
         </div>
         <div className="border-t border-alibaba-gray-700 py-6 text-sm text-alibaba-gray-400">
           {/* Last row: a lamp at each edge, the copyright between them. */}
-          <LampRow>
+          <LampRow state={prefs} onTap={togglePref}>
             {/* hidden trigger: the middle dot. 3 clicks. */}
             <p>
               &copy; 2026 Rolefinder, Inc.{' '}

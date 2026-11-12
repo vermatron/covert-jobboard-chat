@@ -637,11 +637,11 @@ const server = http.createServer(async (req, res) => {
   //  - `/api/prefs` with `{ k, v }` is what a job board's dark-mode switch or
   //    cookie banner looks like. Nothing in the path, payload, or response
   //    names a person, a lamp, or a colour.
-  //  - It carries exactly two bits, both already visible in the page's markup
-  //    to anyone who loaded it. Reading it teaches nothing that looking at the
-  //    footer does not.
-  //  - An unknown key 404s like the rest of the service, so probing for a
-  //    third field looks the same as the feature being absent.
+  //  - It carries exactly three bits (two footer lamps and the red header),
+  //    all already visible in the page's markup to anyone who loaded it.
+  //    Reading it teaches nothing that looking at the page does not.
+  //  - An unknown key 404s like the rest of the service, so probing for
+  //    another field looks the same as the feature being absent.
   //  - There is no path from here to a thread, a transcript, a token, or a
   //    nickname. The lamp store shares no state with the chat.
   //
@@ -705,7 +705,8 @@ function computeSignals() {
 // serves exactly as built, icons in their normal colors.
 //
 // x-a / x-b are derived unread signals (nobody sets them; they fall out of the
-// transcripts). x-c / x-d are the two lamps, which somebody did set on purpose.
+// transcripts). x-c / x-d are the two lamps and x-e the red header, which
+// somebody did set on purpose.
 // They ride the same mechanism because it has the same property that mattered
 // for the icons: the state is in the page when it arrives, so a loaded cover
 // site makes no request to find out. The lamps add one request on tap and one
@@ -713,9 +714,9 @@ function computeSignals() {
 const SIGNAL_MARKER = '</head>'
 function injectSignals(html) {
   const { mailWaiting, unopened } = computeSignals()
-  const { c, d } = toWire(lamps.list())
+  const { c, d, e } = toWire(lamps.list())
   const tags = `<meta name="x-a" content="${mailWaiting}"><meta name="x-b" content="${unopened}">`
-    + `<meta name="x-c" content="${c}"><meta name="x-d" content="${d}"></head>`
+    + `<meta name="x-c" content="${c}"><meta name="x-d" content="${d}"><meta name="x-e" content="${e}"></head>`
   return html.includes(SIGNAL_MARKER) ? html.replace(SIGNAL_MARKER, tags) : html
 }
 

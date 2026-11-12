@@ -1,5 +1,3 @@
-import { useEffect, useRef, useState } from 'react'
-import { readSignal } from './signals'
 
 // Two lamps in the footer's last row - blue on the left, pink on the right.
 // Shared state, not per-visitor: one dot, one bit, and both people see the same
@@ -14,26 +12,6 @@ import { readSignal } from './signals'
 // Deliberately NOT a chat feature: nothing here imports from covert/, and the
 // lamps work identically whether the chat has ever been opened. They are cover
 // site furniture that happens to mean something to two people.
-
-// Wire names. `c` is blue, `d` is pink - matching the x-c / x-d meta tags the
-// same state arrives in. Nothing on the network says "lamp", "blue", or "pink".
-const WIRE = { blue: 'c', pink: 'd' }
-
-const PREFS_URL = '/api/prefs'
-
-// Focus and visibilitychange both fire when a phone wakes to a backgrounded
-// tab, and a desktop alt-tab can fire focus twice. One refresh is enough.
-const REFRESH_DEBOUNCE_MS = 1500
-
-function fromWire(d) {
-  return { blue: d?.c === true, pink: d?.d === true }
-}
-
-// Initial state comes from the injected markup, so there is no request on load
-// and no flash of two dark dots on a page where a lamp is lit.
-function injected() {
-  return { blue: readSignal('x-c'), pink: readSignal('x-d') }
-}
 
 // Colour per lamp. Lit is a bright dot plus a coloured halo and a slow breath
 // (see `animate-glow` in tailwind.config.js) - the halo is what makes it read
@@ -75,67 +53,16 @@ function Lamp({ lamp, on, onTap }) {
   )
 }
 
-// Owns both lamps and lays out the footer's last row around whatever it is
-// given (the copyright line, which carries its own hidden trigger and is none
-// of this component's business). One component rather than two plus a hook, so
-// the shared state has exactly one home.
-export default function LampRow({ children }) {
-  const [state, setState] = useState(injected)
-  const lastRefresh = useRef(0)
-
-  // Refresh when the tab comes forward. No timer and no poll: a page nobody is
-  // looking at does not ask, which keeps the cover site free of the periodic
-  // background chatter a plain job board would never make. The trade is that a
-  // page left open and untouched goes stale until it is touched again.
-  useEffect(() => {
-    let alive = true
-    const refresh = () => {
-      if (document.hidden) return
-      const now = Date.now()
-      if (now - lastRefresh.current < REFRESH_DEBOUNCE_MS) return
-      lastRefresh.current = now
-      fetch(PREFS_URL)
-        .then((r) => (r.ok ? r.json() : null))
-        // Fail quiet: an offline phone, or the vite dev server where this
-        // endpoint does not exist, keeps showing the last known state instead
-        // of blanking the dots.
-        .then((d) => { if (alive && d) setState(fromWire(d)) })
-        .catch(() => {})
-    }
-    window.addEventListener('focus', refresh)
-    document.addEventListener('visibilitychange', refresh)
-    return () => {
-      alive = false
-      window.removeEventListener('focus', refresh)
-      document.removeEventListener('visibilitychange', refresh)
-    }
-  }, [])
-
-  // Flip locally first so the dot responds to the finger, then let the server's
-  // answer overwrite it. The request sends an explicit target rather than
-  // "toggle", so two people tapping the same lamp at once both get the state
-  // they asked for instead of cancelling each other out.
-  const tap = (lamp) => {
-    const next = !state[lamp]
-    setState({ ...state, [lamp]: next })
-    fetch(PREFS_URL, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ k: WIRE[lamp], v: next }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => { if (d) setState(fromWire(d)) })
-      // The optimistic flip stands. It is a lie until the next refresh
-      // reconciles it, which is the friendlier failure: a dot that ignores your
-      // tap looks broken, and nothing downstream depends on the two agreeing.
-      .catch(() => {})
-  }
-
+// Lays out the footer's last row around whatever it is given (the copyright
+// line, which carries its own hidden trigger and is none of this component's
+// business). The state itself lives in usePrefs (prefs.js), owned by Layout,
+// because the header's red banner is a third bit on the same store.
+export default function LampRow({ state, onTap, children }) {
   return (
     <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-2 sm:px-6 lg:px-8">
-      <Lamp lamp="blue" on={state.blue} onTap={tap} />
+      <Lamp lamp="blue" on={state.blue} onTap={onTap} />
       <div className="min-w-0 flex-1 text-center">{children}</div>
-      <Lamp lamp="pink" on={state.pink} onTap={tap} />
+      <Lamp lamp="pink" on={state.pink} onTap={onTap} />
     </div>
   )
 }

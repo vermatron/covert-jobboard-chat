@@ -643,11 +643,23 @@ npm run lamps log 200   # more of them
 ```
 
 The endpoint behind the lamps (`/api/prefs`) is the **one unauthenticated route
-in the service**, and it is made uninteresting rather than hidden: it carries two
+in the service**, and it is made uninteresting rather than hidden: it carries three
 booleans that are already in the markup of any page you loaded, names no lamp or
-colour or person, 404s any key that isn't one of the two, and is rate limited to
+colour or person, 404s any key that isn't one of the three, and is rate limited to
 30 writes a minute. There is no path from it to a thread, a transcript, a token,
 or a nickname - `lamps.js` shares no state with the chat at all.
+
+## Red header
+
+Tap the search button (magnifying glass, top right) **three times inside 1.2
+seconds** and the header turns red - for everyone, on every device. It stays red,
+across reloads and server restarts, until somebody does the same triple tap
+again. A single tap does nothing, same as before.
+
+It is a third bit on the lamp store above and behaves exactly like a lamp: no
+passcode, no ownership, injected into the page as `x-e`, written with `POST
+/api/prefs {"k":"e","v":true|false}`, and logged in `lamps.jsonl` as
+`{ lamp: "red", on, ts }`. `npm run lamps` shows it on its own line.
 
 ## Secrecy model - be clear-eyed
 
