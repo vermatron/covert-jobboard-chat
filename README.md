@@ -326,6 +326,43 @@ cd server
 npm run chats restore-attachment <attachId>   # un-hide; reconnect chat to see it
 ```
 
+## Voice and video notes
+
+Both sides can record a note in the page and send it. There is no extra button:
+while the draft is empty, the send button's slot shows a **microphone**. Tapping
+it swaps the composer row for the recorder, with **Voice** and **Video** tabs.
+Record, stop, listen back, then send or discard.
+
+Recording needs **HTTPS** (see Deploy below). Browsers only hand out the camera
+and microphone on a secure page, so on `http://<pi>:3000` the microphone is not
+drawn and the slot is the send button it always was. Notes other people sent
+still play there.
+
+- **Length**: 90 seconds at most. That is deliberately under the 2-minute idle
+  lock, so the tap that starts a recording (or plays one) always outlives it and
+  the idle timer needs no exception. Do not raise it past the idle window.
+- **Size**: up to 50 MB per recording. The recorder asks for about 1 Mbit/s, so
+  a full-length video note is normally near 12 MB.
+- **Format**: whatever the recording browser can produce that the most devices
+  can play: H.264/AAC mp4 where available, otherwise webm (ogg for Firefox
+  voice). An iPhone older than iOS 17.4 cannot play webm; the bubble says
+  "Can't play" there instead of failing silently.
+- **Camera and microphone are on only while recording** (video also shows a
+  live preview first). Stop, discard, send, switching apps, and the chat locking
+  all release them. Locking mid-recording sends nothing.
+- **Nothing is saved to the device.** A note is fetched on tap with the token in
+  a header, held in memory, and played from there. The server sends it
+  `no-store` and refuses a recording over a `?token=` URL, so no link to one
+  exists to copy, cache or paste. The player has no download item, no
+  picture-in-picture and no casting. Same caveat as the image viewer: this is a
+  **deterrent, not a control**. A screen recording still works.
+- **At rest**: recordings live in `server/data/blobs/` next to the images,
+  unencrypted, and follow the same rules: 🗑 archives the send and the bytes
+  stay on disk. They get no thumbnails and never join the gif catalogue.
+
+The recorder and the player are both in `secret-keeper-ui/src/covert/media.jsx`,
+which opens with the three rules above and why each exists.
+
 ### Thumbnails
 
 Every blob gets two webp renditions next to it in `data/blobs/thumbs/`: `sm`
@@ -543,10 +580,31 @@ This repo has no UI harness to keep, so the walkthrough lives as a skipped test 
 
 ## Deploy on the Pi (and the one real security control)
 
-The app runs plain HTTP - passcode and messages are **cleartext on the wire**.
-That's fine for LAN, but exposing the port to the internet means anyone on the
-path can read everything. **Put it behind a Cloudflare Tunnel** - free HTTPS,
-hides your home IP, no port-forwarding, and **no code changes**:
+The app itself speaks plain HTTP - passcode and messages are **cleartext on the
+wire**. That's fine for LAN, but exposing the port to the internet means anyone
+on the path can read everything, and voice and video notes cannot be recorded at
+all without HTTPS. So something in front of it has to terminate TLS. Two free
+ways, neither needing a code change:
+
+**Caddy + a DuckDNS name** (what the Pi runs now). Forward ports 80 and 443 on
+the router to the Pi, then:
+
+```bash
+sudo apt install -y caddy
+# /etc/caddy/Caddyfile:
+#   yourname.duckdns.org {
+#       reverse_proxy localhost:3000
+#   }
+sudo systemctl reload caddy
+```
+
+Caddy gets a Let's Encrypt certificate and renews it by itself. The DuckDNS
+updater has to keep running, since renewal reaches the Pi through that name.
+Once HTTPS works, remove any router forward to the app's own port: while it is
+open, the cleartext site is still reachable from outside, and a direct caller
+can fake the `X-Forwarded-For` header the passcode rate limit keys on.
+
+**Cloudflare Tunnel** - hides your home IP and needs no port-forwarding:
 
 ```bash
 cloudflared tunnel --url http://localhost:8080

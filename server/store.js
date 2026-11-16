@@ -48,6 +48,14 @@ export const REPLY_EXCERPT_MAX = 140
 // quote: a row is a label, not a read.
 const SUMMARY_EXCERPT_MAX = 90
 
+// { [key]: 'audio' | 'video' } when a message's first attachment is a
+// recording, else {} - spread into a snapshot or a summary, so a photo row has
+// exactly the fields it always had.
+function mediaKind(attachments, key = 'mediaKind') {
+  const kind = attachments?.[0]?.kind
+  return kind === 'audio' || kind === 'video' ? { [key]: kind } : {}
+}
+
 // Whether a timestamp counts as NEW activity on a session.
 //
 // A thread the admin restored from the history panel arrives carrying old
@@ -411,6 +419,9 @@ export class FileStore {
         // Lets the UI say "Photo" for an attachment-only message instead of
         // rendering an empty quote block.
         media: !!target.attachments?.length,
+        // 'audio' | 'video' for a recording, so the quote can say which.
+        // Absent on a photo, and on every record written before recordings.
+        ...mediaKind(target.attachments),
       }
     }
     return null // unknown id: caller still sends, just without a quote
@@ -560,6 +571,7 @@ export class FileStore {
       // Lets a row say "Photo" instead of rendering an empty excerpt, same as
       // replySnapshot's media flag.
       lastMedia: !!last?.attachments?.length,
+      ...mediaKind(last?.attachments, 'lastMediaKind'),
     }
   }
 

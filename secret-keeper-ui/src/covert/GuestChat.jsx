@@ -192,6 +192,16 @@ export default function GuestChat({ session, setSession, onLock }) {
     }
   }
 
+  // A voice or video note from the recorder. True once it is on its way, so the
+  // recorder knows whether to close or to keep the take for another try.
+  async function sendRecording(file, seconds) {
+    const meta = await uploadFile(session.token, file, { duration: seconds })
+    if (!meta) return false
+    send({ type: 'send', text: '', attachments: [meta], replyToId: replyTo?.id })
+    setReplyTo(null)
+    return true
+  }
+
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', attachId })
   const react = (messageId, emoji) => send({ type: 'react', messageId, emoji })
 
@@ -330,6 +340,7 @@ export default function GuestChat({ session, setSession, onLock }) {
           setText={setText}
           onSubmit={submit}
           onPickFile={pickFile}
+          onSendRecording={sendRecording}
           onToggleGifs={toggleGifs}
           gifsOpen={showGifs}
           placeholder="Message"

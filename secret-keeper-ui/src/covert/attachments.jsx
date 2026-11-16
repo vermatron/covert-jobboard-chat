@@ -4,21 +4,29 @@
 // attachments (delete = archive, bytes retained server-side).
 
 import { useEffect, useState } from 'react'
+import { MediaNote, isRecording } from './media.jsx'
 
 // POST a File to /api/upload; returns the attachment ref (or null on failure).
-export async function uploadFile(token, file) {
-  const res = await fetch('/api/upload', {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'content-type': file.type,
-      'x-filename': file.name,
-    },
-    body: file,
-  })
-  if (!res.ok) return null
-  const data = await res.json()
-  return data.meta // { id, kind, mime, name, size, blobId }
+// `duration` (seconds) rides along for a voice or video note, so the bubble can
+// show its length before anyone has fetched the bytes.
+export async function uploadFile(token, file, { duration } = {}) {
+  try {
+    const res = await fetch('/api/upload', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': file.type,
+        'x-filename': file.name,
+        ...(duration ? { 'x-duration': String(duration) } : {}),
+      },
+      body: file,
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    return data.meta // { id, kind, mime, name, size, blobId, duration? }
+  } catch {
+    return null // offline: same answer as a refused upload, the caller keeps the file
+  }
 }
 
 // Render a message's attachments. `token` authorizes the <img> src; `onDelete`
@@ -52,11 +60,17 @@ export function Attachments({ attachments, token, onDelete }) {
           </div>
         ) : (
           <div key={a.id} className="group relative">
-            <Thumb
-              a={a}
-              src={`${src}&size=md`}
-              onOpen={() => setViewing({ src, alt: a.name })}
-            />
+            {isRecording(a) ? (
+              // A voice or video note plays where it sits. It never goes to the
+              // viewer and never gets a URL of its own - see media.jsx.
+              <MediaNote a={a} token={token} />
+            ) : (
+              <Thumb
+                a={a}
+                src={`${src}&size=md`}
+                onOpen={() => setViewing({ src, alt: a.name })}
+              />
+            )}
             {onDelete && (
               <button
                 onClick={(e) => {
