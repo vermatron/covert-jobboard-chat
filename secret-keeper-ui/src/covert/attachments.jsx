@@ -9,18 +9,35 @@ import { MediaNote, isRecording } from './media.jsx'
 // POST a File to /api/upload; returns the attachment ref (or null on failure).
 // `duration` (seconds) rides along for a voice or video note, so the bubble can
 // show its length before anyone has fetched the bytes.
-export async function uploadFile(token, file, { duration } = {}) {
-  try {
-    const res = await fetch('/api/upload', {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': file.type,
-        'x-filename': file.name,
-        ...(duration ? { 'x-duration': String(duration) } : {}),
-      },
-      body: file,
+//
+// `onProgress(fraction)` reports how much of the body has left the device. It
+// switches the request to XMLHttpRequest, because fetch has no upload progress
+// event. Same request either way; a recording is megabytes over a phone's
+// uplink, and "Sending…" with nothing moving looks like a hang.
+export async function uploadFile(token, file, { duration, onProgress } = {}) {
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'content-type': file.type,
+    'x-filename': file.name,
+    ...(duration ? { 'x-duration': String(duration) } : {}),
+  }
+  if (onProgress) {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/upload')
+      for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total) onProgress(e.loaded / e.total) }
+      xhr.onload = () => {
+        if (xhr.status < 200 || xhr.status >= 300) return resolve(null)
+        try { resolve(JSON.parse(xhr.responseText).meta) } catch { resolve(null) }
+      }
+      // Offline, dropped, or timed out: the same answer as a refused upload.
+      xhr.onerror = xhr.onabort = xhr.ontimeout = () => resolve(null)
+      xhr.send(file)
     })
+  }
+  try {
+    const res = await fetch('/api/upload', { method: 'POST', headers, body: file })
     if (!res.ok) return null
     const data = await res.json()
     return data.meta // { id, kind, mime, name, size, blobId, duration? }

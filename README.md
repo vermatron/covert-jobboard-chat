@@ -347,6 +347,14 @@ still play there.
   can play: H.264/AAC mp4 where available, otherwise webm (ogg for Firefox
   voice). An iPhone older than iOS 17.4 cannot play webm; the bubble says
   "Can't play" there instead of failing silently.
+- **Sending** shows how much of the note has uploaded, as a percentage and a
+  bar. A recording is megabytes over a phone's uplink, and a bare "Sending…"
+  looks like a hang.
+- **Full screen**: a video note has an expand button next to its time. It is
+  the same player restyled as an in-page overlay, like the photo viewer, so
+  playback carries on through the switch and it goes away with the chat when
+  it locks. It is not the browser's native fullscreen, which would bring back
+  the system controls and their Download item.
 - **Camera and microphone are on only while recording** (video also shows a
   live preview first). Stop, discard, send, switching apps, and the chat locking
   all release them. Locking mid-recording sends nothing.

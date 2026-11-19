@@ -163,9 +163,9 @@ export default function AdminInbox({ session, onLock }) {
 
   // A voice or video note. No `set`: that files a picture under a gif shelf,
   // and a recording is never catalogue material.
-  async function sendRecording(file, seconds) {
+  async function sendRecording(file, seconds, onProgress) {
     if (!openId) return false
-    const meta = await uploadFile(session.token, file, { duration: seconds })
+    const meta = await uploadFile(session.token, file, { duration: seconds, onProgress })
     if (!meta) return false
     send({ type: 'send', sessionId: openId, text: '', attachments: [meta], replyToId: replyTo?.id })
     setReplyTo(null)

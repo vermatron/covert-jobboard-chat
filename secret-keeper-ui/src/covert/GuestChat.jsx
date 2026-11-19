@@ -194,8 +194,8 @@ export default function GuestChat({ session, setSession, onLock }) {
 
   // A voice or video note from the recorder. True once it is on its way, so the
   // recorder knows whether to close or to keep the take for another try.
-  async function sendRecording(file, seconds) {
-    const meta = await uploadFile(session.token, file, { duration: seconds })
+  async function sendRecording(file, seconds, onProgress) {
+    const meta = await uploadFile(session.token, file, { duration: seconds, onProgress })
     if (!meta) return false
     send({ type: 'send', text: '', attachments: [meta], replyToId: replyTo?.id })
     setReplyTo(null)

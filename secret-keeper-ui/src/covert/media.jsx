@@ -23,7 +23,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import {
-  ArrowPathIcon, MicrophoneIcon, PaperAirplaneIcon, PauseIcon, PlayIcon,
+  ArrowPathIcon, ArrowsPointingInIcon, ArrowsPointingOutIcon, MicrophoneIcon, PaperAirplaneIcon, PauseIcon, PlayIcon,
   StopIcon, TrashIcon, VideoCameraIcon, XMarkIcon,
 } from '@heroicons/react/24/solid'
 
@@ -100,8 +100,8 @@ function describe(err) {
 // The recorder. Rendered by the composer IN PLACE of its row, so it inherits
 // the composer's position above the keyboard and unmounts with the chat.
 //
-// `onSend(file, seconds)` uploads and sends; it resolves true once the note is
-// on its way. Until then the recording is kept, so a failed upload costs a
+// `onSend(file, seconds, onProgress)` uploads and sends; it resolves true once
+// the note is on its way, and calls onProgress(0..1) as the bytes go up. Until then the recording is kept, so a failed upload costs a
 // retry, not the recording.
 export function Recorder({ onSend, onClose }) {
   const [mode, setMode] = useState('audio') // 'audio' | 'video'
@@ -110,6 +110,7 @@ export function Recorder({ onSend, onClose }) {
   const [elapsed, setElapsed] = useState(0)
   const [take, setTake] = useState(null) // { file, url, seconds, kind }
   const [error, setError] = useState(null)
+  const [sent, setSent] = useState(0) // 0..1 of the upload, while 'sending'
 
   const streamRef = useRef(null)
   const recorderRef = useRef(null)
@@ -257,7 +258,8 @@ export function Recorder({ onSend, onClose }) {
   async function sendTake() {
     setPhase('sending')
     setError(null)
-    const ok = await onSend(take.file, take.seconds).catch(() => false)
+    setSent(0)
+    const ok = await onSend(take.file, take.seconds, (f) => { if (alive.current) setSent(f) }).catch(() => false)
     if (!alive.current) return
     if (ok) onClose()
     else { setError('Could not send. Check the connection and try again.'); setPhase('review') }
@@ -350,9 +352,25 @@ export function Recorder({ onSend, onClose }) {
             <RoundButton onClick={discard} disabled={phase === 'sending'} label="Discard recording">
               <TrashIcon className="h-5 w-5" />
             </RoundButton>
-            <p className="min-w-0 flex-1 text-center text-sm text-chat-muted">
-              {phase === 'sending' ? 'Sending…' : 'Send this note?'}
-            </p>
+            {phase === 'sending' ? (
+              <div
+                className="min-w-0 flex-1 px-2"
+                role="progressbar"
+                aria-label="Sending"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(sent * 100)}
+              >
+                <p className="mb-1 text-center text-sm tabular-nums text-chat-muted">
+                  Sending… {Math.round(sent * 100)}%
+                </p>
+                <div className="h-1 overflow-hidden rounded-full bg-white/15">
+                  <div className="h-full bg-chat-accent transition-[width]" style={{ width: `${sent * 100}%` }} />
+                </div>
+              </div>
+            ) : (
+              <p className="min-w-0 flex-1 text-center text-sm text-chat-muted">Send this note?</p>
+            )}
             <button
               type="button"
               onClick={sendTake}
@@ -427,12 +445,27 @@ let nowPlaying = null
 // `load()` resolves to an object URL. Unless `keepUrl` (the recorder owns the
 // URL of its own preview), the URL is revoked on unmount, which is also what
 // drops the bytes when the chat locks.
+//
+// A video can be opened full screen. That is the SAME element restyled as a
+// `fixed inset-0` overlay, not a second player and not requestFullscreen():
+//   - the same element means playback carries on through the switch, and there
+//     is still only one copy of the bytes;
+//   - it stays inside the chat tree, so lock() unmounts it with the chat. The
+//     reasons the image viewer gives for no portal and no native fullscreen
+//     (attachments.jsx) apply here unchanged, and iOS native fullscreen would
+//     also bring back the system controls this player exists to avoid.
+// The idle timer is not suppressed here either.
 function NotePlayer({ kind, seconds, load, keepUrl }) {
   const [state, setState] = useState('idle') // 'idle' | 'loading' | 'ready' | 'error'
   const [url, setUrl] = useState(null)
   const [playing, setPlaying] = useState(false)
   const [pos, setPos] = useState(0)
   const [total, setTotal] = useState(seconds || 0)
+  const [full, setFull] = useState(false)
+  // The bubble keeps its size while the player is lifted out of it, so the
+  // thread behind the overlay does not jump and closing lands where it opened.
+  const [held, setHeld] = useState(0)
+  const box = useRef(null)
   const el = useRef(null)
   const urlRef = useRef(null)
   const wantPlay = useRef(false)
@@ -487,6 +520,20 @@ function NotePlayer({ kind, seconds, load, keepUrl }) {
     }
   }
 
+  function openFull() {
+    setHeld(box.current?.offsetHeight || 0)
+    setFull(true)
+    // Opening is a tap, so it may also be the tap that fetches and starts it.
+    if (state === 'idle' || state === 'error') toggle()
+  }
+
+  useEffect(() => {
+    if (!full) return
+    const onKey = (e) => { if (e.key === 'Escape') setFull(false) }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [full])
+
   function seek(e) {
     const m = el.current
     if (!m || !total) return
@@ -527,21 +574,31 @@ function NotePlayer({ kind, seconds, load, keepUrl }) {
   const noun = kind === 'video' ? 'video note' : 'voice note'
 
   return (
+    <div ref={box} className="w-56 max-w-full" style={full && held ? { minHeight: held } : undefined}>
     <div
-      className="flex w-56 max-w-full flex-col gap-1.5"
+      className={full
+        ? 'fixed inset-0 z-50 flex flex-col gap-2 bg-black px-3 pb-4 pt-3'
+        : 'flex flex-col gap-1.5'}
       data-note={kind}
       data-state={state}
+      data-full={full || undefined}
       style={{ WebkitTouchCallout: 'none' }}
     >
       {kind === 'video' && (
         url ? (
-          <video {...common} onClick={toggle} className="max-h-60 w-full select-none rounded-lg bg-black" />
+          <video
+            {...common}
+            onClick={toggle}
+            className={full
+              ? 'min-h-0 w-full flex-1 select-none bg-black object-contain'
+              : 'max-h-60 w-full select-none rounded-lg bg-black'}
+          />
         ) : (
           <button
             type="button"
             onClick={toggle}
             aria-label={`${label} ${noun}`}
-            className="grid aspect-[4/3] w-full place-items-center rounded-lg bg-black/40 text-white/80"
+            className={`grid w-full place-items-center rounded-lg bg-black/40 text-white/80 ${full ? 'min-h-0 flex-1' : 'aspect-[4/3]'}`}
           >
             <VideoCameraIcon className={`h-8 w-8 ${state === 'loading' ? 'animate-pulse' : ''}`} />
           </button>
@@ -581,7 +638,18 @@ function NotePlayer({ kind, seconds, load, keepUrl }) {
         <span className="shrink-0 text-[11px] tabular-nums text-white/65">
           {state === 'error' ? "Can't play" : clock(playing || pos ? pos : total)}
         </span>
+        {kind === 'video' && (
+          <button
+            type="button"
+            onClick={full ? () => setFull(false) : openFull}
+            aria-label={full ? 'Exit full screen' : 'Full screen'}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-white/15 text-white hover:bg-white/25"
+          >
+            {full ? <ArrowsPointingInIcon className="h-4 w-4" /> : <ArrowsPointingOutIcon className="h-4 w-4" />}
+          </button>
+        )}
       </div>
+    </div>
     </div>
   )
 }
