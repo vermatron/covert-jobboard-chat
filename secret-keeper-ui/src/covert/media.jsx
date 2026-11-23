@@ -33,6 +33,7 @@ export const MAX_SECONDS = 90 // must stay under IDLE_MS (2 min) in useCovert.js
 // is about 12 MB for a full-length note, comfortably inside the server's cap.
 const VIDEO_BPS = 1_000_000
 const AUDIO_BPS = 64_000
+const VIDEO_TIMESLICE_MS = 1000 // see start(): Safari freezes video without one
 
 // The order is about who can PLAY the result, not who can record it.
 //
@@ -224,9 +225,18 @@ export function Recorder({ onSend, onClose }) {
       }
       rec.onerror = () => { setError('Recording failed.'); stop() }
       recorderRef.current = rec
-      // No timeslice: one chunk on stop. Safari's mp4 muxer only writes a
-      // playable file when it is allowed to finish it in one piece.
-      rec.start()
+      // Video is recorded in 1-second slices; the chunks are joined on stop.
+      // This is a workaround, not a preference: started with no timeslice,
+      // Safari's video/mp4 recorder (every browser on an iPhone) stops writing
+      // video samples partway through while audio runs to the end, so the note
+      // freezes on a frame around 15-30 s in. The live preview stays smooth,
+      // so nothing looks wrong while recording. WebKit bug 315091; a timeslice
+      // is the workaround its reporters measured. Do not remove it without
+      // re-testing a 60 s+ video note recorded on an iPhone.
+      //
+      // Voice keeps a single chunk: it does not have the bug, and it works.
+      if (kind === 'video') rec.start(VIDEO_TIMESLICE_MS)
+      else rec.start()
       startedAt.current = performance.now()
       setElapsed(0)
       setPhase('recording')
