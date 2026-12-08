@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { ArrowUturnLeftIcon, LinkIcon, Square2StackIcon, CheckIcon } from '@heroicons/react/24/outline'
 import { Attachments } from './attachments.jsx'
 import { ReactionBar } from './reactions.jsx'
+import { Reels } from './reels.jsx'
 import { copyText, firstUrl, splitUrls } from './clipboard.js'
 import { cleanText, cleanUrl } from './links.js'
 import { fmt } from './time.js'
@@ -40,6 +41,8 @@ export function MessageBubble({
           />
         )}
         {m.text && <MessageText text={m.text} own={own} />}
+        {/* Tap-to-play only: nothing loads from Instagram until asked. */}
+        {m.text && <Reels messageId={m.id} text={m.text} />}
         <Attachments attachments={m.attachments} token={token} onDelete={onDeleteAttachment} />
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <span className="text-[10px] text-white/55">{fmt(m.ts)}</span>
