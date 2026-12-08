@@ -4,6 +4,7 @@ import { Attachments } from './attachments.jsx'
 import { ReactionBar } from './reactions.jsx'
 import { copyText, firstUrl, splitUrls } from './clipboard.js'
 import { fmt } from './time.js'
+import { mediaLabel } from './media.jsx'
 
 // One message bubble, shared by GuestChat and AdminInbox. It lives here rather
 // than twice over because the quote block, the copy control, the scroll anchor,
@@ -85,7 +86,7 @@ function Quote({ quote, label, own, onJump }) {
           </span>
         )}
         <span className="block truncate text-xs text-white/65">
-          {quote.excerpt || (quote.media ? '📷 Photo' : '…')}
+          {quote.excerpt || (quote.media ? mediaLabel(quote.mediaKind) : '…')}
         </span>
       </span>
     </button>
