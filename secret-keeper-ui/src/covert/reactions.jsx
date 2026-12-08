@@ -6,6 +6,17 @@ import { useState } from 'react'
 // offers.
 export const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏']
 
+// How a reaction is DRAWN, which for the heart is not how it is stored. On the
+// wire and on disk it stays '❤️' - the server only accepts the six above, and
+// every heart already in a transcript is that one - but on screen it is the
+// card-suit heart. U+FE0E asks for the text glyph rather than the emoji
+// picture, which is what lets the colour below apply; without it a phone swaps
+// the emoji heart straight back in.
+export function Emoji({ emoji }) {
+  if (emoji !== '❤️') return emoji
+  return <span className="font-sans text-red-500">{'\u2665\uFE0E'}</span>
+}
+
 // Reaction bar shown under a message bubble: existing reactions from both
 // parties, plus a toggle that opens the six-emoji picker.
 //
@@ -32,7 +43,7 @@ export function ReactionBar({ reactions, self, onReact }) {
             actor === self ? 'ring-1 ring-inset ring-white/40' : ''
           }`}
         >
-          {emoji}
+          <Emoji emoji={emoji} />
         </span>
       ))}
       {/* No ⊕ without a handler. That is how a thread opened from the history
@@ -63,7 +74,7 @@ export function ReactionBar({ reactions, self, onReact }) {
                 className="px-0.5 text-base active:scale-125"
                 aria-label={`React with ${emoji}`}
               >
-                {emoji}
+                <Emoji emoji={emoji} />
               </button>
             ))}
           </div>
