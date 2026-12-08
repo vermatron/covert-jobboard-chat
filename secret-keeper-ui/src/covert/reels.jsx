@@ -1,7 +1,7 @@
 // Tap-to-play Instagram reels inside a bubble.
 //
 // A message with an Instagram post/reel link gets a small "Play here" control
-// under its text. Tapping it mounts Instagram's own embed page in an iframe,
+// under its text ("Show here" for a /p/ post, which may be a photo). Tapping it mounts Instagram's own embed page in an iframe,
 // inside the bubble. Nothing is requested from Instagram until that tap: a
 // thread full of reels opens exactly as fast, and as quietly, as one without.
 //
@@ -39,7 +39,7 @@
 // embeds at once.
 
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { PlayIcon, XMarkIcon } from '@heroicons/react/24/solid'
+import { EyeIcon, PlayIcon, XMarkIcon } from '@heroicons/react/24/solid'
 import { instagramEmbedUrl } from './embedUrl.js'
 import { splitUrls } from './clipboard.js'
 
@@ -128,6 +128,13 @@ function Reel({ id, src }) {
     }
   }, [open])
 
+  // The route is all we have to go on, and asking Instagram what a post is
+  // would be a request made before the tap - the one thing this must not do.
+  // /reel/ and /tv/ are always video, so those get the play control. /p/ can be
+  // a photo, a carousel or a video; promising "Play" on what turns out to be a
+  // photo reads as broken, so it gets a neutral "Show" instead.
+  const video = !src.includes('/p/')
+
   if (!open) {
     return (
       <button
@@ -135,8 +142,8 @@ function Reel({ id, src }) {
         onClick={() => setOpenKey(id)}
         className="flex w-fit items-center gap-1.5 rounded-full bg-black/25 py-1 pl-2 pr-3 text-xs text-white/85 hover:bg-black/35"
       >
-        <PlayIcon className="h-3.5 w-3.5" />
-        Play here
+        {video ? <PlayIcon className="h-3.5 w-3.5" /> : <EyeIcon className="h-3.5 w-3.5" />}
+        {video ? 'Play here' : 'Show here'}
       </button>
     )
   }
