@@ -19,6 +19,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { cleanText } from './links.js'
 
 const RESUME_WINDOW = 24 * 60 * 60 * 1000 // idle threads stay resumable this long
 const TWO_DAYS = 2 * 24 * 60 * 60 * 1000 // unread threads stay resumable this long
@@ -200,7 +201,10 @@ export class FileStore {
       id: crypto.randomUUID(),
       sessionId,
       from: msg.from,          // 'guest' | 'admin'
-      text: msg.text ?? '',
+      // Instagram share links are cleaned of the sharer's identifier before
+      // they reach the disk, so it never lands in a transcript or a backup.
+      // The UI cleans again on display because older history is still raw.
+      text: cleanText(msg.text ?? ''),
       attachments: msg.attachments ?? [], // future multimedia refs; empty today
       replyTo: msg.replyTo ?? null, // quote snapshot from replySnapshot(), or null
       ts: now,
@@ -403,7 +407,10 @@ export class FileStore {
     for (const sessionId of sessionIds) {
       const target = (await this.getSession(sessionId)).find((m) => m.id === messageId)
       if (!target) continue
-      const text = String(target.text ?? '').replace(/\s+/g, ' ').trim()
+      // Cleaned BEFORE the cut: a record written before ingest cleaning may
+      // still hold a raw link, and truncating first could leave half an
+      // identifier that no later pass recognises as part of a URL.
+      const text = cleanText(String(target.text ?? '')).replace(/\s+/g, ' ').trim()
       return {
         id: target.id,
         from: target.from,
@@ -556,7 +563,7 @@ export class FileStore {
       firstTs: messages[0]?.ts ?? null,
       lastTs: last?.ts ?? null,
       lastFrom: last?.from ?? null,
-      lastText: (last?.text ?? '').slice(0, SUMMARY_EXCERPT_MAX),
+      lastText: cleanText(last?.text ?? '').slice(0, SUMMARY_EXCERPT_MAX),
       // Lets a row say "Photo" instead of rendering an empty excerpt, same as
       // replySnapshot's media flag.
       lastMedia: !!last?.attachments?.length,

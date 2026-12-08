@@ -3,6 +3,7 @@ import { ArrowUturnLeftIcon, LinkIcon, Square2StackIcon, CheckIcon } from '@hero
 import { Attachments } from './attachments.jsx'
 import { ReactionBar } from './reactions.jsx'
 import { copyText, firstUrl, splitUrls } from './clipboard.js'
+import { cleanText, cleanUrl } from './links.js'
 import { fmt } from './time.js'
 
 // One message bubble, shared by GuestChat and AdminInbox. It lives here rather
@@ -67,6 +68,13 @@ export function MessageBubble({
 // snapshot on the record, so it renders with no lookup and cannot be forged by a
 // modified client.
 //
+// The excerpt is cleaned of Instagram identifiers at render time too: replies
+// written before the server started cleaning carry a raw, possibly truncated
+// copy of the link. Truncation cannot hide an identifier from cleanText - the
+// query string is dropped whole, so a cut-off `?igsh=MW` goes the same way as a
+// full one, and a link cut before the host is complete is not an Instagram URL
+// yet and carries nothing to leak.
+//
 // `own` only picks the accent: the accent blue is close to the own-bubble blue,
 // so inside one it would be a blue mark on a blue field. White at reduced
 // opacity reads on both.
@@ -85,7 +93,7 @@ function Quote({ quote, label, own, onJump }) {
           </span>
         )}
         <span className="block truncate text-xs text-white/65">
-          {quote.excerpt || (quote.media ? '📷 Photo' : '…')}
+          {cleanText(quote.excerpt) || (quote.media ? '📷 Photo' : '…')}
         </span>
       </span>
     </button>
@@ -109,7 +117,7 @@ function MessageText({ text, own }) {
     <p className="whitespace-pre-wrap break-words">
       {splitUrls(text).map((part, i) =>
         part.url
-          ? <span key={i} className={link}>{part.value}</span>
+          ? <span key={i} className={link}>{cleanUrl(part.value)}</span>
           : <span key={i}>{part.value}</span>,
       )}
     </p>
@@ -132,11 +140,14 @@ function IconAction({ onClick, label, children, active }) {
 }
 
 // Copies the first URL in the message when there is one - "easy copy link" - and
-// the whole message otherwise. The tick is a confirmation, not state: copyText
+// the whole message otherwise. The URL is cleaned first: this is the copy that
+// actually gets pasted into a browser, so it is the one that must not carry the
+// sharer's Instagram identifier. The tick is a confirmation, not state: copyText
 // returns false when even the fallback failed, and then nothing changes.
 function CopyAction({ text }) {
   const [done, setDone] = useState(false)
-  const url = firstUrl(text)
+  const raw = firstUrl(text)
+  const url = raw && cleanUrl(raw)
 
   async function copy() {
     if (!await copyText(url || text)) return

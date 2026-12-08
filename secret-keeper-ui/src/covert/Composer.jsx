@@ -1,5 +1,6 @@
 import { PaperAirplaneIcon, PhotoIcon, XMarkIcon } from '@heroicons/react/24/solid'
 import { GifButton } from './gifs.jsx'
+import { cleanText } from './links.js'
 import { useVisualViewport } from './viewport.js'
 
 // The composer, shared by GuestChat and AdminInbox.
@@ -104,7 +105,7 @@ function ReplyPreview({ replyTo, self, peerName, onCancel }) {
           Replying{label ? ` to ${label}` : ''}
         </p>
         <p className="truncate text-xs text-chat-muted">
-          {replyTo.text || (replyTo.attachments?.length ? '📷 Photo' : '')}
+          {cleanText(replyTo.text) || (replyTo.attachments?.length ? '📷 Photo' : '')}
         </p>
       </div>
       <button
