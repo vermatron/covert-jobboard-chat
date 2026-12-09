@@ -66,7 +66,13 @@ export default function AdminInbox({ session, onLock }) {
     }
   }, [onHistory, onMessage, onOlder, onUpdate])
 
-  const { send } = useChatSocket(session.token, onEvent)
+  // After a reconnect (see useChatSocket) the server knows nothing about what
+  // this socket was looking at: the inbox arrives by itself, the open thread
+  // does not. Asking for it again also brings anything that landed while the
+  // socket was down, and onHistory keeps the reader's place when it overlaps.
+  const { send } = useChatSocket(session.token, onEvent, () => {
+    if (openIdRef.current) send({ type: 'open', sessionId: openIdRef.current })
+  })
 
   function open(id, archived = false) {
     setOpenId(id); openIdRef.current = id
@@ -142,7 +148,9 @@ export default function AdminInbox({ session, onLock }) {
     e.preventDefault()
     if (!text.trim() || !openId) return
     // Only the id travels; the server builds the quote from its own record.
-    send({ type: 'send', sessionId: openId, text: text.trim(), replyToId: replyTo?.id })
+    // Not sent (the socket is mid-reconnect): keep the text in the box rather
+    // than clearing a message that went nowhere.
+    if (!send({ type: 'send', sessionId: openId, text: text.trim(), replyToId: replyTo?.id })) return
     setText('')
     setReplyTo(null)
     inputRef.current?.focus() // keeps the keyboard up, same reason as the guest side

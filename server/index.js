@@ -334,12 +334,20 @@ function quotableFor(sessionId) {
 // the no-op it is.
 const ARCHIVED_REFUSES = new Set(['send', 'react', 'archive-attachment', 'curated'])
 
+// Liveness probe. A phone that backgrounds the browser can leave the client
+// holding a socket that looks open and is dead, so on coming back it asks the
+// socket to prove itself (see useChatSocket.js). Answered for both roles, and
+// deliberately nothing else: it reads nothing, writes nothing, and touches no
+// seen marker or activity clock, so it cannot be mistaken for presence.
+const PONG = JSON.stringify({ type: 'pong' })
+
 wss.on('connection', (ws, req, auth) => {
   if (auth.role === 'admin') {
     adminSockets.add(ws)
     ws.on('close', () => adminSockets.delete(ws))
     ws.on('message', async (raw) => {
       const m = JSON.parse(raw)
+      if (m.type === 'ping') return ws.send(PONG)
       // Reading an archived thread must not be able to turn into writing one.
       // Guarded here rather than only in the UI because the client is not the
       // thing being trusted, and because a write would bump lastActivityAt on a
@@ -465,6 +473,7 @@ wss.on('connection', (ws, req, auth) => {
   bindGuest(ws, sessionId)
   ws.on('message', async (raw) => {
     const m = JSON.parse(raw)
+    if (m.type === 'ping') return ws.send(PONG)
     if (m.type === 'send') {
       // Same server-side resolution as the admin path. `sessionId` is the one
       // bound to this token, so the curated check is against THIS guest's

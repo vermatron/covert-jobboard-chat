@@ -171,7 +171,9 @@ export default function GuestChat({ session, setSession, onLock }) {
     e.preventDefault()
     if (!text.trim()) return
     // Only the id travels; the server builds the quote from its own record.
-    send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })
+    // Not sent (the socket is mid-reconnect): keep the text in the box rather
+    // than clearing a message that went nowhere.
+    if (!send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })) return
     setText('')
     setReplyTo(null)
     // Keeps the keyboard up for the next message. The send button already

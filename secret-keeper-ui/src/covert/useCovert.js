@@ -45,12 +45,31 @@ export function useCovert() {
       idleTimer.current = setTimeout(lock, IDLE_MS)
     }
     // Left the tab/window: start the away grace timer instead of locking now.
+    //
+    // The moment of leaving is kept as well as the timer, because the timer
+    // alone cannot be trusted on a phone. A backgrounded browser gets frozen,
+    // and a frozen page runs no timers: the two minutes can pass, and many
+    // more, without `lock` ever being called. Coming back then fired `back`,
+    // which cancelled the overdue timer - and a chat that had been away for
+    // an hour was simply open again. The clock time is the one thing a freeze
+    // cannot stop, so that is what `back` goes by.
+    //
+    // First leave wins: blur and visibilitychange usually both fire for one
+    // departure, and a second one must not push the start time later.
+    let awaySince = null
     const leave = () => {
+      if (awaySince === null) awaySince = Date.now()
       clearTimeout(awayTimer.current)
       awayTimer.current = setTimeout(lock, AWAY_MS)
     }
-    // Came back within the grace window: cancel the away timer.
-    const back = () => clearTimeout(awayTimer.current)
+    // Came back. Within the grace window: cancel the away timer. Past it:
+    // lock now, whatever the timer managed to do while the page was asleep.
+    const back = () => {
+      clearTimeout(awayTimer.current)
+      const since = awaySince
+      awaySince = null
+      if (since !== null && Date.now() - since >= AWAY_MS) lock()
+    }
     const onVisibility = () => (document.hidden ? leave() : back())
 
     bump()
