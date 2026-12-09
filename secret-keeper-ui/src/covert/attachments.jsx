@@ -4,21 +4,46 @@
 // attachments (delete = archive, bytes retained server-side).
 
 import { useEffect, useState } from 'react'
+import { MediaNote, isRecording } from './media.jsx'
 
 // POST a File to /api/upload; returns the attachment ref (or null on failure).
-export async function uploadFile(token, file) {
-  const res = await fetch('/api/upload', {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'content-type': file.type,
-      'x-filename': file.name,
-    },
-    body: file,
-  })
-  if (!res.ok) return null
-  const data = await res.json()
-  return data.meta // { id, kind, mime, name, size, blobId }
+// `duration` (seconds) rides along for a voice or video note, so the bubble can
+// show its length before anyone has fetched the bytes.
+//
+// `onProgress(fraction)` reports how much of the body has left the device. It
+// switches the request to XMLHttpRequest, because fetch has no upload progress
+// event. Same request either way; a recording is megabytes over a phone's
+// uplink, and "Sending…" with nothing moving looks like a hang.
+export async function uploadFile(token, file, { duration, onProgress } = {}) {
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'content-type': file.type,
+    'x-filename': file.name,
+    ...(duration ? { 'x-duration': String(duration) } : {}),
+  }
+  if (onProgress) {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/upload')
+      for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total) onProgress(e.loaded / e.total) }
+      xhr.onload = () => {
+        if (xhr.status < 200 || xhr.status >= 300) return resolve(null)
+        try { resolve(JSON.parse(xhr.responseText).meta) } catch { resolve(null) }
+      }
+      // Offline, dropped, or timed out: the same answer as a refused upload.
+      xhr.onerror = xhr.onabort = xhr.ontimeout = () => resolve(null)
+      xhr.send(file)
+    })
+  }
+  try {
+    const res = await fetch('/api/upload', { method: 'POST', headers, body: file })
+    if (!res.ok) return null
+    const data = await res.json()
+    return data.meta // { id, kind, mime, name, size, blobId, duration? }
+  } catch {
+    return null // offline: same answer as a refused upload, the caller keeps the file
+  }
 }
 
 // Render a message's attachments. `token` authorizes the <img> src; `onDelete`
@@ -52,11 +77,17 @@ export function Attachments({ attachments, token, onDelete }) {
           </div>
         ) : (
           <div key={a.id} className="group relative">
-            <Thumb
-              a={a}
-              src={`${src}&size=md`}
-              onOpen={() => setViewing({ src, alt: a.name })}
-            />
+            {isRecording(a) ? (
+              // A voice or video note plays where it sits. It never goes to the
+              // viewer and never gets a URL of its own - see media.jsx.
+              <MediaNote a={a} token={token} />
+            ) : (
+              <Thumb
+                a={a}
+                src={`${src}&size=md`}
+                onOpen={() => setViewing({ src, alt: a.name })}
+              />
+            )}
             {onDelete && (
               <button
                 onClick={(e) => {

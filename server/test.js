@@ -11,7 +11,7 @@ import { Readable } from 'node:stream'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { FileStore, RESUME_WINDOW, REACTIONS, REPLY_EXCERPT_MAX } from './store.js'
-import { BlobStore, TooLarge, BadType, MAX_BYTES } from './blobs.js'
+import { BlobStore, TooLarge, BadType, MAX_BYTES, MAX_MEDIA_BYTES } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, BLUE, PINK, RED } from './lamps.js'
 import { computeCode, RateLimiter } from './auth.js'
@@ -2480,4 +2480,62 @@ test('a guest message with an Instagram link is stored and delivered clean (end-
     assert.ok(all.includes(CLEAN_IG))
     assert.ok(!/igsh|utm_source/.test(all))
   })
+})
+
+// --- Voice and video notes ---------------------------------------------------
+
+test('a recording is stored by kind, with its own cap, its length, and no thumbnails', async () => {
+  const b = await tmpBlobs()
+  const rec = (mime, bytes, extra) => b.write(Readable.from([Buffer.from(bytes)]), { mime, name: 'note', ...extra })
+
+  const voice = await rec('audio/webm', 'VOICE', { duration: '12.34' })
+  assert.equal(voice.kind, 'audio')
+  assert.equal(voice.duration, 12.3) // rounded: it is a label, not a measurement
+  const clip = await rec('video/webm', 'CLIP', { duration: 5 })
+  assert.equal(clip.kind, 'video')
+
+  // Same container, different kind: each must read back as what it was sent as.
+  assert.equal((await b.read(voice.blobId)).mime, 'audio/webm')
+  assert.equal((await b.read(clip.blobId)).mime, 'video/webm')
+  assert.equal((await b.read((await rec('audio/mp4', 'M4A')).blobId)).mime, 'audio/mp4')
+  assert.equal((await b.read((await rec('video/mp4', 'MP4')).blobId)).mime, 'video/mp4')
+
+  // A length that is not a positive number is dropped, never stored as junk.
+  for (const bad of ['abc', -3, 0, undefined, 'Infinity']) {
+    assert.equal((await rec('audio/ogg', `x${bad}`, { duration: bad })).duration, undefined)
+  }
+  // An image never carries one, whatever the header said.
+  assert.equal((await rec('image/png', 'PNG', { duration: 9 })).duration, undefined)
+
+  // No renditions, and asking for one neither queues work nor logs a failure.
+  assert.equal(await b.queueThumbs(clip.blobId), false)
+  assert.equal(await b.thumb(clip.blobId, 'md'), null)
+  assert.ok(!b._failed.has(clip.blobId)) // not even attempted
+  // The thumbnail backfill and the gif importer only ever see pictures.
+  assert.deepEqual(await b.listIds(), [(await rec('image/png', 'PNG')).blobId])
+  assert.equal(BlobStore.mimeForExt('.mp4'), null)
+  assert.equal(BlobStore.mimeForExt('.webm'), null)
+  assert.equal(BlobStore.mimeForExt('.gif'), 'image/gif')
+
+  // Past the image cap is fine for a recording; past its own cap is not.
+  const big = await b.write(Readable.from([Buffer.alloc(MAX_BYTES + 1)]), { mime: 'video/mp4', name: 'big' })
+  assert.equal(big.size, MAX_BYTES + 1)
+  await assert.rejects(
+    b.write(Readable.from([Buffer.alloc(MAX_MEDIA_BYTES + 1)]), { mime: 'video/mp4', name: 'huge' }),
+    (e) => e instanceof TooLarge,
+  )
+  assert.ok(!(await fs.readdir(b.dir)).some((f) => f.startsWith('.tmp-'))) // partial cleaned up
+})
+
+test('a quote and a history row say which kind of recording, and nothing new for a photo', async () => {
+  const s = await tmpStore()
+  const sess = await s.createSession('ann', 'Ann', 1000)
+  const photo = await s.append(sess.sessionId, { from: 'guest', text: '', attachments: [{ id: 'p', kind: 'image', blobId: 'x' }] }, 1001)
+  const voice = await s.append(sess.sessionId, { from: 'guest', text: '', attachments: [{ id: 'v', kind: 'audio', blobId: 'y' }] }, 1002)
+
+  const q1 = await s.replySnapshot([sess.sessionId], photo.id)
+  assert.equal(q1.media, true)
+  assert.ok(!('mediaKind' in q1))
+  const q2 = await s.replySnapshot([sess.sessionId], voice.id)
+  assert.equal(q2.mediaKind, 'audio')
 })

@@ -9,7 +9,7 @@ import { promises as fs, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
 import { FileStore, REACTIONS, countsAsNew } from './store.js'
-import { BlobStore, TooLarge, BadType } from './blobs.js'
+import { BlobStore, TooLarge, BadType, kindOf } from './blobs.js'
 import { GifCatalogue, GENERAL, CURATED } from './gifs.js'
 import { LampStore, lampFromWire, toWire } from './lamps.js'
 import {
@@ -604,6 +604,7 @@ const server = http.createServer(async (req, res) => {
       const meta = await blobs.write(req, {
         mime: (req.headers['content-type'] || '').split(';')[0].trim(),
         name: req.headers['x-filename'],
+        duration: req.headers['x-duration'], // recordings only; see blobs.js
       })
       return json(res, 200, { blobId: meta.blobId, meta })
     } catch (e) {
@@ -624,11 +625,34 @@ const server = http.createServer(async (req, res) => {
   //
   // No cache headers, deliberately: nothing from the chat should be written to
   // the phone's disk cache.
+  //
+  // A recording (audio/video) is stricter, because it is the most sensitive
+  // thing this route serves:
+  //  - Authorization header only. The player fetches the bytes into memory and
+  //    plays them from there, so it never needs a URL an element can load -
+  //    and without one there is no /api/blob/<id>?token=... to end up in a
+  //    media cache, a "copy video address" menu, or the address bar.
+  //  - no-store, spelled out. A browser treats media more eagerly than images
+  //    (range caches, offline copies), so this one is not left to the absence
+  //    of validators.
+  //  - nosniff + inline, so no browser decides the response is a file to save.
   if (p.startsWith('/api/blob/') && req.method === 'GET') {
-    if (!tokens.get(url.searchParams.get('token'))) return notFound(res)
+    const byHeader = !!tokens.get(bearer(req))
+    if (!byHeader && !tokens.get(url.searchParams.get('token'))) return notFound(res)
     const blobId = p.slice('/api/blob/'.length)
     const original = await blobs.read(blobId)
     if (!original) return notFound(res)
+    if (kindOf(original.mime) !== 'image') {
+      if (!byHeader) return notFound(res)
+      res.writeHead(200, {
+        'content-type': original.mime,
+        'content-length': original.size,
+        'cache-control': 'no-store',
+        'content-disposition': 'inline',
+        'x-content-type-options': 'nosniff',
+      })
+      return createReadStream(original.file).pipe(res)
+    }
     const size = url.searchParams.get('size')
     const found = (size && await blobs.thumb(blobId, size)) || original
     res.writeHead(200, { 'content-type': found.mime, 'content-length': found.size })

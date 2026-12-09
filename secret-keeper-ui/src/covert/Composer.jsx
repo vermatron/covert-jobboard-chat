@@ -1,4 +1,6 @@
-import { PaperAirplaneIcon, PhotoIcon, XMarkIcon } from '@heroicons/react/24/solid'
+import { useState } from 'react'
+import { MicrophoneIcon, PaperAirplaneIcon, PhotoIcon, XMarkIcon } from '@heroicons/react/24/solid'
+import { Recorder, canRecord, mediaLabel } from './media.jsx'
 import { GifButton } from './gifs.jsx'
 import { cleanText } from './links.js'
 import { useVisualViewport } from './viewport.js'
@@ -17,11 +19,22 @@ import { useVisualViewport } from './viewport.js'
 // Anything a chat does differently stays with that chat: the placeholder, what
 // happens to a picked file (the admin files it under a gif shelf), and what the
 // send payload looks like. There is no branch in here on which chat is hosting.
+//
+// Voice and video notes add NO button to the row, because the row has no room
+// for one at 320px. The send button's slot shows a microphone while the draft
+// is empty - there is nothing to send then anyway - and tapping it swaps the
+// whole row for the recorder (media.jsx). `onSendRecording(file, seconds)` is
+// the chat's half: upload, then send, resolving true once it is on its way.
+// Without that prop, or on a page that cannot record (plain HTTP), the slot is
+// the send button it always was.
 export function Composer({
   text, setText, onSubmit, onPickFile, onToggleGifs, gifsOpen,
   placeholder, replyTo, self, peerName, onCancelReply, inputRef, fileRef,
+  onSendRecording,
 }) {
   const { keyboard } = useVisualViewport()
+  const [recording, setRecording] = useState(false)
+  const micInstead = !text.trim() && !!onSendRecording && canRecord()
   return (
     <form
       onSubmit={onSubmit}
@@ -33,7 +46,8 @@ export function Composer({
       style={{ paddingBottom: keyboard ? '0.5rem' : 'max(0.5rem, env(safe-area-inset-bottom))' }}
     >
       {replyTo && <ReplyPreview replyTo={replyTo} self={self} peerName={peerName} onCancel={onCancelReply} />}
-      <div className="flex items-center gap-1.5">
+      {recording && <Recorder onSend={onSendRecording} onClose={() => setRecording(false)} />}
+      <div className={recording ? 'hidden' : 'flex items-center gap-1.5'}>
         <input
           ref={fileRef}
           type="file"
@@ -58,6 +72,16 @@ export function Composer({
           // ~150px.
           className="h-11 min-w-0 flex-1 rounded-full bg-chat-surface px-4 text-base text-chat-text outline-none placeholder-chat-muted focus:bg-chat-raised"
         />
+        {micInstead ? (
+          <button
+            type="button"
+            onClick={() => setRecording(true)}
+            aria-label="Record a voice or video note"
+            className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text"
+          >
+            <MicrophoneIcon className="h-5 w-5" />
+          </button>
+        ) : (
         <button
           type="submit"
           disabled={!text.trim()}
@@ -72,6 +96,7 @@ export function Composer({
         >
           <PaperAirplaneIcon className="h-5 w-5" />
         </button>
+        )}
       </div>
     </form>
   )
@@ -105,7 +130,7 @@ function ReplyPreview({ replyTo, self, peerName, onCancel }) {
           Replying{label ? ` to ${label}` : ''}
         </p>
         <p className="truncate text-xs text-chat-muted">
-          {cleanText(replyTo.text) || (replyTo.attachments?.length ? '📷 Photo' : '')}
+          {cleanText(replyTo.text) || (replyTo.attachments?.length ? mediaLabel(replyTo.attachments[0].kind) : '')}
         </p>
       </div>
       <button

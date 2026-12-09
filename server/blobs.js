@@ -38,12 +38,39 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import sharp from 'sharp'
 
-const MAX_BYTES = 10 * 1024 * 1024 // 10 MB
+const MAX_BYTES = 10 * 1024 * 1024 // 10 MB, images
+// Voice and video notes recorded in the page. The client caps a recording at 90
+// seconds and asks the encoder for about 1 Mbit/s, which lands near 12 MB, but
+// a browser is free to ignore the bitrate hint (Safari has), so the cap leaves
+// room for that instead of bouncing an honest recording.
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024
 const EXT = { // allowlist: MIME -> extension. Anything not here is rejected.
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/gif': 'gif',
   'image/webp': 'webp',
+  // What MediaRecorder produces: mp4 from Safari (and Chrome when asked), webm
+  // from Chrome and Firefox, ogg from Firefox for audio. read() maps an
+  // extension back to exactly one MIME, so audio and video in the same
+  // container need different extensions: an audio-only webm is `.weba`, an
+  // audio-only mp4 is `.m4a`.
+  'audio/webm': 'weba',
+  'audio/mp4': 'm4a',
+  'audio/ogg': 'ogg',
+  'video/webm': 'webm',
+  'video/mp4': 'mp4',
+}
+// 'image' | 'audio' | 'video', from an allowlisted MIME. It decides the size
+// cap, whether thumbnails are rendered, and which player the bubble draws.
+export const kindOf = (mime) => String(mime || '').split('/')[0]
+const capFor = (mime) => (kindOf(mime) === 'image' ? MAX_BYTES : MAX_MEDIA_BYTES)
+// A recording's length in seconds, as the client measured it. Cosmetic - it is
+// what the bubble shows before the bytes are fetched - so it is clamped to
+// something sane and never trusted for anything else.
+const MAX_DURATION_S = 60 * 60
+function cleanDuration(v) {
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n * 10) / 10, MAX_DURATION_S) : undefined
 }
 // Two accepted id shapes: sha256 (written now) and the random UUIDs written by
 // earlier versions. Both are hex-and-dashes only, so neither can carry a slash
@@ -99,13 +126,17 @@ export class BlobStore {
     return Object.prototype.hasOwnProperty.call(EXT, mime)
   }
 
-  // Reverse of the allowlist, for the one caller that has a filename instead of
-  // a Content-Type: the gif import CLI. Null for anything not allowed, so the
-  // extension can only ever pick a MIME already on the list.
+  // Reverse of the allowlist, for the callers that have a filename instead of
+  // a Content-Type: the gif import CLI and the thumbnail backfill. Null for
+  // anything not allowed, so the extension can only ever pick a MIME already
+  // on the list. Images only - both callers deal in pictures, and a stray
+  // .mp4 in a gif drop folder must not be filed as a gif.
   static mimeForExt(ext) {
     let e = String(ext || '').replace(/^\./, '').toLowerCase()
     if (e === 'jpeg') e = 'jpg'
-    for (const [mime, allowed] of Object.entries(EXT)) if (allowed === e) return mime
+    for (const [mime, allowed] of Object.entries(EXT)) {
+      if (allowed === e && kindOf(mime) === 'image') return mime
+    }
     return null
   }
 
@@ -119,9 +150,11 @@ export class BlobStore {
   // in-flight upload as a blob no matter when it is called. The rename is a
   // create-time move rather than a mutation of anything already published, so
   // it does not fight the append-only grain of the rest of the store.
-  async write(src, { mime, name }) {
+  async write(src, { mime, name, duration }) {
     if (!this.isAllowed(mime)) throw new BadType(mime)
     const ext = EXT[mime]
+    const kind = kindOf(mime)
+    const cap = capFor(mime)
     const temp = path.join(this.dir, `.tmp-${crypto.randomUUID()}`)
     const hash = crypto.createHash('sha256')
     const out = createWriteStream(temp)
@@ -130,7 +163,7 @@ export class BlobStore {
       await new Promise((resolve, reject) => {
         src.on('data', (chunk) => {
           size += chunk.length
-          if (size > MAX_BYTES) {
+          if (size > cap) {
             src.destroy()
             out.destroy()
             reject(new TooLarge())
@@ -168,12 +201,16 @@ export class BlobStore {
 
     // Fire and forget: the upload answers now, and the bubble shows the
     // original until the renditions land. A no-op if they already exist.
-    this.queueThumbs(blobId)
+    // Recordings get none: sharp cannot open them, and there is no ffmpeg here
+    // to pull a frame with.
+    if (kind === 'image') this.queueThumbs(blobId)
 
+    const length = kind === 'image' ? undefined : cleanDuration(duration)
     return {
       id: crypto.randomUUID(), // attachment ref id (per send, distinct from blobId)
-      kind: 'image',
+      kind,
       mime,
+      ...(length ? { duration: length } : {}),
       name: name || `file.${ext}`,
       size,
       blobId,
@@ -253,7 +290,7 @@ export class BlobStore {
 
   async _renderThumbs(blobId) {
     const found = await this.read(blobId)
-    if (!found) return false
+    if (!found || kindOf(found.mime) !== 'image') return false // a recording has no renditions
     const sidecar = path.join(this.thumbDir, `${blobId}.json`)
     try {
       await fs.stat(sidecar) // written last, so this means everything is done
@@ -297,8 +334,8 @@ export class BlobStore {
     return true
   }
 
-  // Every blobId on disk, for the backfill CLI. In-flight uploads (.tmp-) and
-  // the thumbs/ folder are not blobs.
+  // Every IMAGE blobId on disk, for the thumbnail backfill CLI. In-flight
+  // uploads (.tmp-), the thumbs/ folder and recordings are not on the list.
   async listIds() {
     const ids = []
     for (const f of await fs.readdir(this.dir)) {
@@ -311,4 +348,4 @@ export class BlobStore {
   }
 }
 
-export { MAX_BYTES }
+export { MAX_BYTES, MAX_MEDIA_BYTES }

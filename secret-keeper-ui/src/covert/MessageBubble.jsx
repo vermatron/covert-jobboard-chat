@@ -7,6 +7,7 @@ import { copyText, firstUrl, splitUrls } from './clipboard.js'
 import { cleanText, cleanUrl } from './links.js'
 import { fmt } from './time.js'
 import { useTripleTap } from './tripleTap.js'
+import { mediaLabel } from './media.jsx'
 
 // Must be one of the six in reactions.jsx / server/store.js (REACTIONS), or the
 // server drops it. It is drawn as the card-suit heart; see Emoji in reactions.jsx.
@@ -48,13 +49,16 @@ export function MessageBubble({
   }, { taps: 2, windowMs: 350 })
   // Taps on the bubble's own controls are theirs: a quick second tap on the
   // quote, a photo, the reaction picker or the reel player is not a like.
+  // Everything in the attachments area is excluded wholesale (data-no-heart):
+  // a voice or video note is all controls - play, the seek bar, full screen -
+  // and scrubbing through one with two quick taps must not heart it.
   // `.fixed` covers the full-screen layers that render INSIDE the bubble (the
   // photo viewer and the reaction picker's backdrop): a tap that dismisses one
   // of those bubbles up to here, and is not a tap on the message.
   const onTap = (e) => {
     // closest() walks all the way up, and the chat itself sits in a fixed
     // overlay - so only a match INSIDE this bubble counts.
-    const control = e.target.closest('button, img, iframe, video, .fixed')
+    const control = e.target.closest('button, img, iframe, video, .fixed, [data-no-heart]')
     if (control && control !== e.currentTarget && e.currentTarget.contains(control)) return
     onDoubleTap()
   }
@@ -97,7 +101,9 @@ export function MessageBubble({
         {m.text && <MessageText text={m.text} own={own} />}
         {/* Tap-to-play only: nothing loads from Instagram until asked. */}
         {m.text && <Reels messageId={m.id} text={m.text} />}
-        <Attachments attachments={m.attachments} token={token} onDelete={onDeleteAttachment} />
+        <div data-no-heart>
+          <Attachments attachments={m.attachments} token={token} onDelete={onDeleteAttachment} />
+        </div>
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <span className="text-[10px] text-white/55">{fmt(m.ts)}</span>
           <ReactionBar
@@ -150,7 +156,7 @@ function Quote({ quote, label, own, onJump }) {
           </span>
         )}
         <span className="block truncate text-xs text-white/65">
-          {cleanText(quote.excerpt) || (quote.media ? '📷 Photo' : '…')}
+          {cleanText(quote.excerpt) || (quote.media ? mediaLabel(quote.mediaKind) : '…')}
         </span>
       </span>
     </button>
