@@ -63,9 +63,18 @@ export default {
           '0%, 100%': { opacity: '1' },
           '50%': { opacity: '0.55' },
         },
+        // The heart that answers a double tap on a bubble: in fast, out slow,
+        // and it ends invisible so nothing is left sitting on the message.
+        'heart-pop': {
+          '0%': { opacity: '0', transform: 'scale(0.4)' },
+          '25%': { opacity: '1', transform: 'scale(1.25)' },
+          '45%': { opacity: '1', transform: 'scale(1)' },
+          '100%': { opacity: '0', transform: 'scale(1)' },
+        },
       },
       animation: {
         glow: 'glow 3.2s ease-in-out infinite',
+        'heart-pop': 'heart-pop 0.7s ease-out forwards',
       },
     },
   },

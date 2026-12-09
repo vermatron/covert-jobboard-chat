@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { MicrophoneIcon, PaperAirplaneIcon, PhotoIcon, XMarkIcon } from '@heroicons/react/24/solid'
 import { Recorder, canRecord, mediaLabel } from './media.jsx'
 import { GifButton } from './gifs.jsx'
+import { cleanText } from './links.js'
 import { useVisualViewport } from './viewport.js'
 
 // The composer, shared by GuestChat and AdminInbox.
@@ -129,7 +130,7 @@ function ReplyPreview({ replyTo, self, peerName, onCancel }) {
           Replying{label ? ` to ${label}` : ''}
         </p>
         <p className="truncate text-xs text-chat-muted">
-          {replyTo.text || (replyTo.attachments?.length ? mediaLabel(replyTo.attachments[0].kind) : '')}
+          {cleanText(replyTo.text) || (replyTo.attachments?.length ? mediaLabel(replyTo.attachments[0].kind) : '')}
         </p>
       </div>
       <button

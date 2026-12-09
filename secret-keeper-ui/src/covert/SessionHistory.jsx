@@ -1,3 +1,4 @@
+import { cleanText } from './links.js'
 import { dayLabel, span } from './time.js'
 import { mediaLabel } from './media.jsx'
 
@@ -55,7 +56,7 @@ function Row({ r, current, onOpen, onRestore, onArchive }) {
   // firstTs is null on a thread nobody typed in (admin "+ New", never used), so
   // fall back to when it was created rather than rendering an empty span.
   const from = r.firstTs ?? r.createdAt
-  const last = r.lastMedia && !r.lastText ? mediaLabel(r.lastMediaKind) : r.lastText
+  const last = r.lastMedia && !r.lastText ? mediaLabel(r.lastMediaKind) : cleanText(r.lastText)
   const who = r.lastFrom === 'admin' ? 'You' : r.nickname
 
   return (

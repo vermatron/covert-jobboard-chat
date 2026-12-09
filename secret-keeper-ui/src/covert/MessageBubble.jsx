@@ -1,10 +1,17 @@
 import { useState } from 'react'
 import { ArrowUturnLeftIcon, LinkIcon, Square2StackIcon, CheckIcon } from '@heroicons/react/24/outline'
 import { Attachments } from './attachments.jsx'
-import { ReactionBar } from './reactions.jsx'
+import { Emoji, ReactionBar } from './reactions.jsx'
+import { Reels } from './reels.jsx'
 import { copyText, firstUrl, splitUrls } from './clipboard.js'
+import { cleanText, cleanUrl } from './links.js'
 import { fmt } from './time.js'
+import { useTripleTap } from './tripleTap.js'
 import { mediaLabel } from './media.jsx'
+
+// Must be one of the six in reactions.jsx / server/store.js (REACTIONS), or the
+// server drops it. It is drawn as the card-suit heart; see Emoji in reactions.jsx.
+const HEART = '❤️'
 
 // One message bubble, shared by GuestChat and AdminInbox. It lives here rather
 // than twice over because the quote block, the copy control, the scroll anchor,
@@ -21,16 +28,68 @@ export function MessageBubble({
   onReply, onJump, onReact, onDeleteAttachment,
 }) {
   const own = m.from === self
+
+  // Double tap anywhere on the bubble to heart it.
+  //
+  // It only ever ADDS the heart. The server toggles a reaction off when the
+  // same emoji is sent twice, so a double tap on a message you already hearted
+  // must not send at all - otherwise liking something twice would unlike it.
+  // (A different reaction of yours is replaced by the heart, which is what the
+  // server does with any new emoji.) Taking a heart back is the ⊕ picker's job.
+  //
+  // Counted from `click`, not `dblclick`: iOS Safari does not fire dblclick
+  // reliably on a tap. The window is short, unlike the triple tap's - that one
+  // guards a hidden door, this one has to not swallow two ordinary taps.
+  const [burst, setBurst] = useState(0) // bumps to replay the heart pop
+  const canHeart = !!onReact
+  const hearted = m.reactions?.[self] === HEART
+  const onDoubleTap = useTripleTap(() => {
+    setBurst((n) => n + 1)
+    if (!hearted) onReact(m.id, HEART)
+  }, { taps: 2, windowMs: 350 })
+  // Taps on the bubble's own controls are theirs: a quick second tap on the
+  // quote, a photo, the reaction picker or the reel player is not a like.
+  // Everything in the attachments area is excluded wholesale (data-no-heart):
+  // a voice or video note is all controls - play, the seek bar, full screen -
+  // and scrubbing through one with two quick taps must not heart it.
+  // `.fixed` covers the full-screen layers that render INSIDE the bubble (the
+  // photo viewer and the reaction picker's backdrop): a tap that dismisses one
+  // of those bubbles up to here, and is not a tap on the message.
+  const onTap = (e) => {
+    // closest() walks all the way up, and the chat itself sits in a fixed
+    // overlay - so only a match INSIDE this bubble counts.
+    const control = e.target.closest('button, img, iframe, video, .fixed, [data-no-heart]')
+    if (control && control !== e.currentTarget && e.currentTarget.contains(control)) return
+    onDoubleTap()
+  }
+
   return (
     // The id is the jump target for a quote tap (see onJump in the chats).
     <div id={`m-${m.id}`} className={`flex ${own ? 'justify-end' : 'justify-start'}`}>
       <div
-        className={`group max-w-[78%] px-3 py-2 text-[15px] leading-snug transition-shadow ${
+        onClick={canHeart ? onTap : undefined}
+        // touch-manipulation: without it a phone reads the double tap as
+        // "zoom the page" before the second click ever reaches us.
+        className={`group relative max-w-[78%] touch-manipulation px-3 py-2 text-[15px] leading-snug transition-shadow ${
           own
             ? 'rounded-2xl rounded-br-md bg-chat-mine'
             : 'rounded-2xl rounded-bl-md bg-chat-surface'
         } ${highlighted ? 'ring-2 ring-chat-accent' : ''}`}
       >
+        {burst > 0 && (
+          // Keyed on the count so each double tap remounts it and the
+          // animation plays again. Pointer events off: it must never eat a tap.
+          <span
+            key={burst}
+            aria-hidden="true"
+            // Gone once it has played, so no invisible heart is left in the
+            // bubble's text for a copy or a screen reader to pick up.
+            onAnimationEnd={() => setBurst(0)}
+            className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center text-5xl opacity-0 animate-heart-pop"
+          >
+            <Emoji emoji={HEART} />
+          </span>
+        )}
         {m.replyTo && (
           <Quote
             quote={m.replyTo}
@@ -40,7 +99,11 @@ export function MessageBubble({
           />
         )}
         {m.text && <MessageText text={m.text} own={own} />}
-        <Attachments attachments={m.attachments} token={token} onDelete={onDeleteAttachment} />
+        {/* Tap-to-play only: nothing loads from Instagram until asked. */}
+        {m.text && <Reels messageId={m.id} text={m.text} />}
+        <div data-no-heart>
+          <Attachments attachments={m.attachments} token={token} onDelete={onDeleteAttachment} />
+        </div>
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <span className="text-[10px] text-white/55">{fmt(m.ts)}</span>
           <ReactionBar
@@ -68,6 +131,13 @@ export function MessageBubble({
 // snapshot on the record, so it renders with no lookup and cannot be forged by a
 // modified client.
 //
+// The excerpt is cleaned of Instagram identifiers at render time too: replies
+// written before the server started cleaning carry a raw, possibly truncated
+// copy of the link. Truncation cannot hide an identifier from cleanText - the
+// query string is dropped whole, so a cut-off `?igsh=MW` goes the same way as a
+// full one, and a link cut before the host is complete is not an Instagram URL
+// yet and carries nothing to leak.
+//
 // `own` only picks the accent: the accent blue is close to the own-bubble blue,
 // so inside one it would be a blue mark on a blue field. White at reduced
 // opacity reads on both.
@@ -86,7 +156,7 @@ function Quote({ quote, label, own, onJump }) {
           </span>
         )}
         <span className="block truncate text-xs text-white/65">
-          {quote.excerpt || (quote.media ? mediaLabel(quote.mediaKind) : '…')}
+          {cleanText(quote.excerpt) || (quote.media ? mediaLabel(quote.mediaKind) : '…')}
         </span>
       </span>
     </button>
@@ -110,7 +180,7 @@ function MessageText({ text, own }) {
     <p className="whitespace-pre-wrap break-words">
       {splitUrls(text).map((part, i) =>
         part.url
-          ? <span key={i} className={link}>{part.value}</span>
+          ? <span key={i} className={link}>{cleanUrl(part.value)}</span>
           : <span key={i}>{part.value}</span>,
       )}
     </p>
@@ -133,11 +203,14 @@ function IconAction({ onClick, label, children, active }) {
 }
 
 // Copies the first URL in the message when there is one - "easy copy link" - and
-// the whole message otherwise. The tick is a confirmation, not state: copyText
+// the whole message otherwise. The URL is cleaned first: this is the copy that
+// actually gets pasted into a browser, so it is the one that must not carry the
+// sharer's Instagram identifier. The tick is a confirmation, not state: copyText
 // returns false when even the fallback failed, and then nothing changes.
 function CopyAction({ text }) {
   const [done, setDone] = useState(false)
-  const url = firstUrl(text)
+  const raw = firstUrl(text)
+  const url = raw && cleanUrl(raw)
 
   async function copy() {
     if (!await copyText(url || text)) return

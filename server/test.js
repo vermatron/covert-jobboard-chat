@@ -2420,6 +2420,68 @@ test('end-to-end: a reaction or a removal pushes one updated message, never the 
 })
 // --- end agent B block -------------------------------------------------------
 
+// --- Instagram identifier stripping at ingest --------------------------------
+// A shared Instagram link carries the sharer's account id (?igsh=...). It must
+// never reach the disk, a reply quote, or a history row. The pure rules are in
+// links.test.js; these cover where the store applies them.
+
+const RAW_IG = 'https://www.instagram.com/someuser/reel/DAbc123xyz/?igsh=MWx5eWNsb3Q2dGx0NQ==&utm_source=ig_web'
+const CLEAN_IG = 'https://www.instagram.com/reel/DAbc123xyz/'
+
+test('append cleans Instagram links before they are written to disk', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'))
+  const s = await new FileStore(dir).init()
+  const sess = await s.createSession('alex', 'Alex', 1000)
+  const rec = await s.append(sess.sessionId, { from: 'guest', text: `watch ${RAW_IG} lol https://example.com/?a=1` }, 1001)
+  assert.equal(rec.text, `watch ${CLEAN_IG} lol https://example.com/?a=1`)
+  // The file itself, not just the returned record: that is what a backup copies.
+  const onDisk = await fs.readFile(s._file(sess.sessionId), 'utf8')
+  assert.ok(onDisk.includes(CLEAN_IG))
+  assert.ok(!/igsh/.test(onDisk), 'identifier must not be on disk')
+})
+
+test('replySnapshot and sessionSummary clean a record that predates ingest cleaning', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'store-'))
+  const s = await new FileStore(dir).init()
+  const sess = await s.createSession('alex', 'Alex', 1000)
+  // Write the legacy raw row straight to the transcript, bypassing append.
+  const legacy = { id: 'legacy-1', sessionId: sess.sessionId, from: 'admin', text: RAW_IG, attachments: [], replyTo: null, ts: 1001 }
+  await fs.appendFile(s._file(sess.sessionId), JSON.stringify(legacy) + '\n')
+  const snap = await s.replySnapshot([sess.sessionId], 'legacy-1')
+  assert.equal(snap.excerpt, CLEAN_IG)
+  const sum = await s.sessionSummary(sess.sessionId)
+  assert.equal(sum.lastText, CLEAN_IG)
+  // Cleaned before the cut: a long preamble pushing the identifier past the
+  // excerpt limit must not leave a half-identifier either.
+  const pad = 'x'.repeat(REPLY_EXCERPT_MAX - 60)
+  await fs.appendFile(s._file(sess.sessionId), JSON.stringify({ ...legacy, id: 'legacy-2', text: `${pad} ${RAW_IG}` }) + '\n')
+  const snap2 = await s.replySnapshot([sess.sessionId], 'legacy-2')
+  assert.ok(!/igsh/.test(snap2.excerpt))
+})
+
+test('a guest message with an Instagram link is stored and delivered clean (end-to-end)', async () => {
+  await withServer(async (base, dataDir) => {
+    const g = await guestAuth(base, 'ig-guest')
+    const a = await adminAuth(base)
+    const gws = await wsOpen(base, g.token)
+    const aws = await wsOpen(base, a.token)
+    const got = []
+    aws.on('message', (d) => got.push(JSON.parse(String(d))))
+    await settle()
+    aws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    gws.send(JSON.stringify({ type: 'send', text: RAW_IG }))
+    await settle()
+    const delivered = got.find((f) => f.type === 'message')
+    assert.equal(delivered.message.text, CLEAN_IG)
+    gws.close(); aws.close()
+    const files = (await fs.readdir(dataDir, { recursive: true })).filter((f) => f.endsWith('.jsonl'))
+    const all = (await Promise.all(files.map((f) => fs.readFile(path.join(dataDir, f), 'utf8')))).join('\n')
+    assert.ok(all.includes(CLEAN_IG))
+    assert.ok(!/igsh|utm_source/.test(all))
+  })
+})
+
 // --- Voice and video notes ---------------------------------------------------
 
 test('a recording is stored by kind, with its own cap, its length, and no thumbnails', async () => {

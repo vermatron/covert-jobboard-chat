@@ -6,6 +6,31 @@ import { useState } from 'react'
 // offers.
 export const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏']
 
+// How a reaction is DRAWN, which for the heart is not how it is stored. On the
+// wire and on disk it stays '❤️' - the server only accepts the six above, and
+// every heart already in a transcript is that one - but on screen it is the
+// card-suit heart.
+//
+// It is an inline SVG, not the U+2665 character. As text the suit heart comes
+// out of whatever font the device picks: about half the size of the emoji
+// beside it on one phone, and swapped back for the emoji heart on another. A
+// path is the same shape and the same size everywhere. It is sized in em so it
+// follows the font size of wherever it is used (pill, picker, the double-tap
+// pop), and 1.15em with a small drop is what makes it sit level with, and as
+// big as, the five real emoji next to it.
+export function Emoji({ emoji }) {
+  if (emoji !== '❤️') return emoji
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      className="inline-block h-[1.15em] w-[1.15em] fill-red-500 align-[-0.2em]"
+    >
+      <path d="M12 22.5C9.6 19.2 1 13.6 1 7.6 1 4.2 3.6 1.5 6.8 1.5c2.2 0 4.1 1.2 5.2 3.1 1.1-1.9 3-3.1 5.2-3.1C20.4 1.5 23 4.2 23 7.6c0 6-8.6 11.6-11 14.9z" />
+    </svg>
+  )
+}
+
 // Reaction bar shown under a message bubble: existing reactions from both
 // parties, plus a toggle that opens the six-emoji picker.
 //
@@ -32,7 +57,7 @@ export function ReactionBar({ reactions, self, onReact }) {
             actor === self ? 'ring-1 ring-inset ring-white/40' : ''
           }`}
         >
-          {emoji}
+          <Emoji emoji={emoji} />
         </span>
       ))}
       {/* No ⊕ without a handler. That is how a thread opened from the history
@@ -63,7 +88,7 @@ export function ReactionBar({ reactions, self, onReact }) {
                 className="px-0.5 text-base active:scale-125"
                 aria-label={`React with ${emoji}`}
               >
-                {emoji}
+                <Emoji emoji={emoji} />
               </button>
             ))}
           </div>
