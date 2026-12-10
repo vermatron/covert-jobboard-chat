@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useBodyLock } from './viewport.js'
 
 // In-page passcode overlay. No URL change. Guest = code + nickname.
@@ -13,8 +13,17 @@ export default function Passcode({ onEnter, onClose }) {
   // The cover site must not scroll away underneath while a field is focused.
   useBodyLock()
 
-  async function submit(e) {
+  const sending = useRef(false) // one request at a time, whichever path asked
+  const touch = useRef(null) // where a finger went down on the button's strip
+
+  function submit(e) {
     e.preventDefault()
+    go()
+  }
+
+  async function go() {
+    if (sending.current) return
+    sending.current = true
     setBusy(true)
     setErr('')
     try {
@@ -25,7 +34,7 @@ export default function Passcode({ onEnter, onClose }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       })
-      if (!res.ok) { setErr('Nothing to see here.'); setBusy(false); return }
+      if (!res.ok) { setErr('Nothing to see here.'); setBusy(false); sending.current = false; return }
       const data = await res.json()
       onEnter(
         admin
@@ -35,7 +44,27 @@ export default function Passcode({ onEnter, onClose }) {
     } catch {
       setErr('Nothing to see here.')
       setBusy(false)
+      sending.current = false
     }
+  }
+
+  // On an iPhone the first tap on Continue is sometimes lost: the keyboard
+  // starts to close under the finger, the page shifts, and Safari never turns
+  // the touch into a click. A touch still ENDS on whatever it started on, so
+  // the strip around the button submits on touchend and does not wait for a
+  // click that may not come. A finger that travelled was a scroll, not a tap.
+  function touchStart(e) {
+    const t = e.touches[0]
+    touch.current = t ? { x: t.clientX, y: t.clientY } : null
+  }
+  function touchEnd(e) {
+    const from = touch.current
+    const t = e.changedTouches[0]
+    touch.current = null
+    if (!from || !t || Math.hypot(t.clientX - from.x, t.clientY - from.y) > 12) return
+    e.preventDefault() // no click to follow: this was it
+    document.activeElement?.blur?.()
+    go()
   }
 
   return (
@@ -47,17 +76,17 @@ export default function Passcode({ onEnter, onClose }) {
       // caret or keep a tap alive when the field under it slides: the caret
       // sat over the button and the first tap on it was lost. Near the top,
       // the card is clear of the keyboard without having to follow it.
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/70 pb-4 pt-[min(6vh,3rem)] backdrop-blur-sm sm:items-center sm:pt-4"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/70 pb-4 pt-[min(3vh,1.5rem)] backdrop-blur-sm sm:items-center sm:pt-4"
       onClick={onClose}
     >
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={submit}
-        className="w-[92%] max-w-sm rounded-2xl bg-chat-panel p-6 text-white shadow-2xl border border-white/10"
+        className="w-[92%] max-w-sm rounded-2xl bg-chat-panel p-4 text-white shadow-2xl border border-white/10"
       >
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-2 flex items-center justify-between">
           <h2 className="text-lg font-semibold">{admin ? 'Admin' : 'Enter'}</h2>
-          <button type="button" onClick={onClose} className="text-chat-muted hover:text-chat-text">✕</button>
+          <button type="button" onClick={onClose} className="-m-2 grid h-11 w-11 place-items-center text-chat-muted hover:text-chat-text">✕</button>
         </div>
 
         {!admin && (
@@ -66,7 +95,7 @@ export default function Passcode({ onEnter, onClose }) {
             value={nickname}
             onChange={(e) => setNickname(e.target.value)}
             placeholder="Name"
-            className="mb-3 w-full rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised"
+            className="mb-2 w-full rounded-lg bg-chat-surface px-4 py-2.5 outline-none placeholder-chat-muted focus:bg-chat-raised"
           />
         )}
         <input
@@ -75,18 +104,23 @@ export default function Passcode({ onEnter, onClose }) {
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="Code"
-          className="mb-3 w-full rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised"
+          className="mb-2 w-full rounded-lg bg-chat-surface px-4 py-2.5 outline-none placeholder-chat-muted focus:bg-chat-raised"
         />
 
         {err && <p className="mb-3 text-sm text-red-400">{err}</p>}
 
-        <button
-          type="submit"
-          disabled={busy}
-          className="w-full rounded-lg bg-chat-accent py-3 font-semibold hover:bg-chat-accentHi disabled:opacity-50"
-        >
-          {busy ? '…' : 'Continue'}
-        </button>
+        {/* The strip is taller than the button, so a tap that lands a little
+            high or low still counts, and the button sits clear of the field
+            above it. */}
+        <div className="-mb-2 pb-4 pt-3" onTouchStart={touchStart} onTouchEnd={touchEnd}>
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full rounded-lg bg-chat-accent py-3.5 font-semibold hover:bg-chat-accentHi disabled:opacity-50"
+          >
+            {busy ? '…' : 'Continue'}
+          </button>
+        </div>
 
         <button
           type="button"
