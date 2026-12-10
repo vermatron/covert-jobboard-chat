@@ -1,14 +1,17 @@
+import { useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { BriefcaseIcon, MagnifyingGlassIcon, BellIcon, UserCircleIcon } from '@heroicons/react/24/outline'
 import { MagnifyingGlassIcon as MagnifyingGlassSolid } from '@heroicons/react/24/solid'
 import LampRow from './Lamps'
 import { readSignal } from './signals'
 import { usePrefs } from './prefs'
+import SignInModal from './SignInModal'
+import NotificationMenu from './NotificationMenu'
 // The gesture only - nothing chat-related comes with it.
 import { useTripleTap } from '../covert/tripleTap'
 
 // Job-board cover shell. The footer copyright "·" is the hidden 3-click trigger
-// (onSecret). Nothing here references a chat.
+// (onStaff). Nothing here references a chat.
 //
 // Triple-tapping the search button paints the header red for everyone, and it
 // stays red until somebody triple-taps it again. The bit is shared and stored on
@@ -25,17 +28,42 @@ import { useTripleTap } from '../covert/tripleTap'
 const mailWaiting = readSignal('x-a')  // search icon
 const unopened = readSignal('x-b')     // briefcase icon
 
-export default function Layout({ children, onSecret, onNote }) {
+const footerCols = [
+  { title: 'For Candidates', links: [
+    { label: 'Browse Jobs', path: '/' },
+    { label: 'Salary Guide', path: '/salaries' },
+    { label: 'Career Advice', path: '/advice' },
+  ] },
+  { title: 'For Employers', links: [
+    { label: 'Post a Job', path: '/employers' },
+    { label: 'Pricing', path: '/employers' },
+    { label: 'Browse Companies', path: '/companies' },
+  ] },
+  { title: 'Company', links: [
+    { label: 'About Us', path: '/about' },
+    { label: 'Help Center', path: '/help' },
+    { label: 'Contact', path: '/contact' },
+  ] },
+]
+
+export default function Layout({ children, onStaff, onNote }) {
   const location = useLocation()
   const [prefs, togglePref] = usePrefs()
   const red = prefs.red
   const onSearch = useTripleTap(() => togglePref('red'))
+  const [signIn, setSignIn] = useState(false)
+  const [bell, setBell] = useState(false)
+  const bellRef = useRef(null)
   const nav = [
     { path: '/', label: 'Jobs' },
-    { path: '/', label: 'Companies' },
-    { path: '/', label: 'Salaries' },
-    { path: '/', label: 'For Employers' },
+    { path: '/companies', label: 'Companies' },
+    { path: '/salaries', label: 'Salaries' },
+    { path: '/employers', label: 'For Employers' },
   ]
+  const isActive = (path) =>
+    path === '/'
+      ? location.pathname === '/' || location.pathname.startsWith('/jobs')
+      : location.pathname.startsWith(path)
 
   return (
     <div className="min-h-screen flex flex-col bg-alibaba-gray-50">
@@ -51,9 +79,13 @@ export default function Layout({ children, onSecret, onNote }) {
               <span className={`text-2xl font-bold ${red ? 'text-white' : 'text-alibaba-gray-800'}`}>Rolefinder</span>
             </Link>
             <nav className="hidden md:flex space-x-1">
-              {nav.map((l, i) => (
-                <Link key={i} to={l.path} className={`px-4 py-2 rounded-lg text-sm font-medium ${
-                  red ? 'text-white hover:bg-red-700' : 'text-alibaba-gray-700 hover:bg-alibaba-gray-100'}`}>
+              {nav.map((l) => (
+                <Link key={l.label} to={l.path} aria-current={isActive(l.path) ? 'page' : undefined} className={`px-4 py-2 rounded-lg text-sm font-medium ${
+                  red
+                    ? `text-white hover:bg-red-700 ${isActive(l.path) ? 'bg-red-700' : ''}`
+                    : isActive(l.path)
+                      ? 'text-alibaba-orange bg-alibaba-gray-100'
+                      : 'text-alibaba-gray-700 hover:bg-alibaba-gray-100'}`}>
                   {l.label}
                 </Link>
               ))}
@@ -77,11 +109,16 @@ export default function Layout({ children, onSecret, onNote }) {
                   ? <MagnifyingGlassSolid className="w-5 h-5 text-white" />
                   : <MagnifyingGlassIcon className={`w-5 h-5 ${red ? 'text-white' : 'text-alibaba-gray-600'}`} />}
               </button>
-              <button className={`p-2 rounded-lg ${red ? 'hover:bg-red-700' : 'hover:bg-alibaba-gray-100'}`}>
-                <BellIcon className={`w-5 h-5 ${red ? 'text-white' : 'text-alibaba-gray-600'}`} />
+              <div className="relative">
+                <button ref={bellRef} type="button" onClick={() => setBell((v) => !v)} className={`p-2 rounded-lg ${red ? 'hover:bg-red-700' : 'hover:bg-alibaba-gray-100'}`}>
+                  <BellIcon className={`w-5 h-5 ${red ? 'text-white' : 'text-alibaba-gray-600'}`} />
+                </button>
+                {bell && <NotificationMenu anchorRef={bellRef} onClose={() => setBell(false)} />}
+              </div>
+              <button type="button" onClick={() => setSignIn(true)} className="hidden sm:block btn-primary py-2 px-4 text-sm">Sign in</button>
+              <button type="button" onClick={() => setSignIn(true)} className="sm:hidden">
+                <UserCircleIcon className={`w-8 h-8 ${red ? 'text-red-200' : 'text-alibaba-gray-400'}`} />
               </button>
-              <button className="hidden sm:block btn-primary py-2 px-4 text-sm">Sign in</button>
-              <UserCircleIcon className={`w-8 h-8 sm:hidden ${red ? 'text-red-200' : 'text-alibaba-gray-400'}`} />
             </div>
           </div>
         </div>
@@ -96,13 +133,13 @@ export default function Layout({ children, onSecret, onNote }) {
             <h3 onClick={onNote} className="text-lg font-bold mb-4 cursor-default select-none touch-manipulation">Rolefinder</h3>
             <p className="text-alibaba-gray-400 text-sm">Where great people meet great teams.</p>
           </div>
-          {['For Candidates', 'For Employers', 'Company'].map((h) => (
-            <div key={h}>
-              <h3 className="font-semibold mb-4">{h}</h3>
+          {footerCols.map((col) => (
+            <div key={col.title}>
+              <h3 className="font-semibold mb-4">{col.title}</h3>
               <ul className="space-y-2 text-sm text-alibaba-gray-400">
-                <li><a href="#" className="hover:text-alibaba-orange">Browse Jobs</a></li>
-                <li><a href="#" className="hover:text-alibaba-orange">Career Advice</a></li>
-                <li><a href="#" className="hover:text-alibaba-orange">Help Center</a></li>
+                {col.links.map((l) => (
+                  <li key={l.label}><Link to={l.path} className="hover:text-alibaba-orange">{l.label}</Link></li>
+                ))}
               </ul>
             </div>
           ))}
@@ -114,15 +151,18 @@ export default function Layout({ children, onSecret, onNote }) {
             <p>
               &copy; 2026 Rolefinder, Inc.{' '}
               <span
-                onClick={onSecret}
+                onClick={onStaff}
                 className="cursor-default select-none px-1"
                 aria-hidden="true"
               >·</span>{' '}
-              Privacy · Terms · Sitemap
+              <Link to="/privacy" className="hover:text-alibaba-orange">Privacy</Link> ·{' '}
+              <Link to="/terms" className="hover:text-alibaba-orange">Terms</Link> ·{' '}
+              <Link to="/sitemap" className="hover:text-alibaba-orange">Sitemap</Link>
             </p>
           </LampRow>
         </div>
       </footer>
+      {signIn && <SignInModal onClose={() => setSignIn(false)} />}
     </div>
   )
 }

@@ -2993,3 +2993,143 @@ test('a quote and a history row say which kind of recording, and nothing new for
   const q2 = await s.replySnapshot([sess.sessionId], voice.id)
   assert.equal(q2.mediaKind, 'audio')
 })
+
+// --- What an outsider can tell -----------------------------------------------
+// Checks on the service as someone with only the address sees it.
+
+test('a refused endpoint and a path that does not exist are the same answer', async () => {
+  await withServer(async (base) => {
+    const probe = async (method, p, body) => {
+      const r = await fetch(base + p, {
+        method,
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': crypto.randomUUID() },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      })
+      return { status: r.status, type: r.headers.get('content-type'), text: await r.text() }
+    }
+    const nothing = await probe('POST', '/api/nothing-here', { code: '1' })
+    assert.equal(nothing.status, 404, 'an unknown api path is a 404, not the page')
+
+    // Every real route, refused. None may differ from the path that is not there.
+    for (const [method, p, body] of [
+      ['POST', '/api/auth', { code: 'wrong', name: 'x' }],
+      ['POST', '/api/auth', { code: 'wrong', text: 'hello' }],
+      ['POST', '/api/admin/auth', { code: 'wrong' }],
+      ['POST', '/api/upload', {}],
+      ['POST', '/api/session/new', {}],
+      ['POST', '/api/prefs', { k: 'zz', v: true }],
+    ]) {
+      assert.deepEqual(await probe(method, p, body), nothing, `${method} ${p} gives itself away`)
+    }
+
+    // Reads: a blob with no token against an api path that was never there.
+    const noRead = await probe('GET', '/api/nothing-here')
+    assert.equal(noRead.status, 404)
+    for (const p of ['/api/blob/abc', '/api/auth', '/api/admin/auth', '/api/upload', '/api/session/new']) {
+      assert.deepEqual(await probe('GET', p), noRead, `GET ${p} gives itself away`)
+    }
+
+    // A write to an ordinary page path is not served the page either.
+    assert.equal((await probe('POST', '/jobs/anything', {})).status, 404)
+    // ...while reading one still is: the site's own routes must keep working.
+    assert.equal((await probe('GET', '/jobs/anything')).status, 200)
+  })
+})
+
+test('what is behind the sign-in is served to a token and to nobody else', async (t) => {
+  const built = path.join(__dirname, '..', 'secret-keeper-ui', 'dist', 'assets')
+  let files
+  try { files = await fs.readdir(built) } catch { files = [] }
+  if (!files.includes('console.js')) return t.skip('UI not built')
+
+  await withServer(async (base) => {
+    const missing = await fetch(base + '/assets/no-such-file.js')
+    const get = (q = '') => fetch(base + '/assets/console.js' + q)
+
+    // No token, a made-up token: exactly a file that does not exist.
+    for (const q of ['', '?t=', '?t=nope', '?token=nope']) {
+      const r = await get(q)
+      assert.equal(r.status, missing.status, `console.js${q}`)
+      assert.equal(await r.text(), await missing.clone().text())
+    }
+
+    // A guest's token and the admin's both open it, and it is not cached.
+    const g = await guestAuth(base, 'ann')
+    const a = await adminAuth(base)
+    for (const token of [g.token, a.token]) {
+      const r = await get(`?t=${token}`)
+      assert.equal(r.status, 200)
+      assert.equal(r.headers.get('cache-control'), 'no-store')
+      assert.match(await r.text(), /ws\?token=/, 'this is where the socket code lives')
+    }
+
+    // Everything a visitor is handed without a token says nothing about what
+    // is behind it. These strings each belong to one screen of the console.
+    const tells = [
+      'ws?token=', '/api/upload', '/api/blob', '/api/session/new',
+      'Reply to this message', 'from the front page', 'New messages', 'MediaRecorder', 'instagram',
+      'chat-', 'heart-pop',
+      // The session's field names: the public side passes the sign-in answer
+      // through without ever spelling them.
+      'sessionId', 'nickname', '"guest"',
+    ]
+    const html = await fetch(base + '/').then((r) => r.text())
+    assert.doesNotMatch(html, /chat|covert/i, 'the page source')
+    for (const f of files.filter((f) => f !== 'console.js')) {
+      const body = (await fetch(base + '/assets/' + f).then((r) => r.text())).toLowerCase()
+      for (const s of tells) assert.ok(!body.includes(s.toLowerCase()), `${f} contains "${s}"`)
+      // Not even as a view name or a prop: the word itself, anywhere.
+      assert.doesNotMatch(body, /chat|covert|onsecret/, `${f} names what is hidden`)
+    }
+  })
+})
+
+test('the sign-in card says `name`; the older `nickname` still works', async () => {
+  await withServer(async (base) => {
+    const post = (body) => fetch(base + '/api/auth', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: computeCode(), ...body }),
+    })
+    const byName = await post({ name: 'Rae' })
+    assert.equal(byName.status, 200)
+    const first = await byName.json()
+    const byNick = await (await post({ nickname: 'rae' })).json()
+    assert.equal(byNick.sessionId, first.sessionId, 'the same person, the same thread')
+    assert.equal(byNick.resumed, true)
+    assert.equal((await post({})).status, 404, 'no name at all is still refused')
+  })
+})
+
+test('the job board forms post somewhere, and nothing is kept', async () => {
+  await withServer(async (base, dataDir) => {
+    const post = (p, body) => fetch(base + p, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const before = (await fs.readdir(dataDir)).sort()
+
+    // Nobody has an account, so every sign-in is a wrong password.
+    const login = await post('/api/login', { email: 'a@b.co', password: 'hunter2' })
+    assert.equal(login.status, 401)
+    assert.deepEqual(await login.json(), { error: 'invalid_credentials' })
+
+    for (const p of ['/api/applications', '/api/leads']) {
+      const r = await post(p, { name: 'Ann', email: 'ann@example.com', note: 'x'.repeat(5000) })
+      assert.equal(r.status, 202)
+      assert.deepEqual(await r.json(), { ok: true })
+    }
+
+    // The body is discarded: no file appeared, none grew a line with it.
+    assert.deepEqual((await fs.readdir(dataDir)).sort(), before)
+    for (const f of before) {
+      const st = await fs.stat(path.join(dataDir, f))
+      if (!st.isFile()) continue
+      const text = await fs.readFile(path.join(dataDir, f), 'utf8')
+      assert.ok(!text.includes('hunter2') && !text.includes('ann@example.com'), `${f} kept form data`)
+    }
+    // Only as a POST: reading these paths is the same 404 as any other.
+    assert.equal((await fetch(base + '/api/login')).status, 404)
+  })
+})

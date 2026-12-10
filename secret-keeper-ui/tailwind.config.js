@@ -1,34 +1,26 @@
 /** @type {import('tailwindcss').Config} */
 export default {
+  // Listed by hand, not globbed over src/: this file builds the stylesheet
+  // every visitor gets, and the console under src/covert/ has its own
+  // (tailwind.console.config.js), which ships inside the console itself.
   content: [
     "./index.html",
-    "./src/**/*.{js,ts,jsx,tsx}",
+    "./src/*.{js,jsx}",
+    "./src/pages/**/*.{js,jsx}",
+    "./src/components/**/*.{js,jsx}",
+    "./src/covert/Passcode.jsx",
+    "./src/covert/Note.jsx",
   ],
   theme: {
     extend: {
       colors: {
-        // The covert chat's own palette. Kept as a SEPARATE group rather than
-        // repainting alibaba.* below, because the cover site must not move: its
-        // orange is a disguise and its green icons are the signal channel.
-        //
-        // Reviewable boundary: an `alibaba-*` class under src/covert/ is a
-        // mistake, and so is a `chat-*` class anywhere else.
-        //
-        // Accent is blue, not the messenger-green the surfaces suggest - green
-        // already means "something is waiting for you" on the cover site, and a
-        // green send button would be the one place those two vocabularies
-        // overlap. `mine` is deeper than `accent` so white text and a
-        // white-tinted timestamp both clear 4.5:1 on an own bubble; the old
-        // orange bubble needed black-tinted text to manage that at all.
-        chat: {
-          bg: '#0A0F16',       // behind the transcript
-          panel: '#121A24',    // header, composer, thread list, gif sheet
-          surface: '#1C2633',  // incoming bubble, inputs
-          raised: '#26323F',   // hover / popovers
-          line: '#222E3B',     // hairlines
-          mine: '#1D53C6',     // own bubble
-          accent: '#3D82F7',   // send, links, dividers, quote bar
-          accentHi: '#2A6BE0', // accent hover
+        // The dark card the staff sign-in and the notice box are drawn on.
+        ink: {
+          panel: '#121A24',
+          surface: '#1C2633',
+          raised: '#26323F',
+          accent: '#3D82F7',
+          accentHi: '#2A6BE0',
           text: '#E8EDF4',
           muted: '#93A0B4',
         },
@@ -63,18 +55,9 @@ export default {
           '0%, 100%': { opacity: '1' },
           '50%': { opacity: '0.55' },
         },
-        // The heart that answers a double tap on a bubble: in fast, out slow,
-        // and it ends invisible so nothing is left sitting on the message.
-        'heart-pop': {
-          '0%': { opacity: '0', transform: 'scale(0.4)' },
-          '25%': { opacity: '1', transform: 'scale(1.25)' },
-          '45%': { opacity: '1', transform: 'scale(1)' },
-          '100%': { opacity: '0', transform: 'scale(1)' },
-        },
       },
       animation: {
         glow: 'glow 3.2s ease-in-out infinite',
-        'heart-pop': 'heart-pop 0.7s ease-out forwards',
       },
     },
   },

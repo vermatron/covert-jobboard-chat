@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-// Covert-access state machine. Views: 'cover' | 'passcode' | 'chat' | 'note'.
+// Covert-access state machine. Views: 'cover' | 'passcode' | 'console' | 'note'.
+// ('console' is the chat. The view is named for what the public bundle calls it:
+// these strings ship to every visitor, and none of them may say what is here.)
 // ('note' is the one-way box in Note.jsx. It holds no token, but it holds what
 // someone is typing, so it sits under the same two clocks as the chat and lands
 // back on the cover site the same way.)
@@ -21,7 +23,7 @@ const AWAY_MS = 2 * 60 * 1000
 
 export function useCovert() {
   const [view, setView] = useState('cover')
-  const [session, setSession] = useState(null) // {token, sessionId, role, nickname}
+  const [session, setSession] = useState(null) // the sign-in response, plus {admin, name}
   const idleTimer = useRef(null)
   const awayTimer = useRef(null)
 
@@ -37,12 +39,12 @@ export function useCovert() {
 
   const enter = useCallback((s) => {
     setSession(s)
-    setView('chat')
+    setView('console')
   }, [])
 
   // Idle + backgrounding guards, active while the chat or the note box is open.
   useEffect(() => {
-    if (view !== 'chat' && view !== 'note') return
+    if (view !== 'console' && view !== 'note') return
 
     // Reset the idle countdown on any interaction.
     const bump = () => {

@@ -1,10 +1,14 @@
+import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { MapPinIcon, BriefcaseIcon, CurrencyDollarIcon, CheckIcon } from '@heroicons/react/24/outline'
 import { getJob } from '../jobs'
+import ApplyModal from '../components/ApplyModal'
 
 export default function JobDetail() {
   const { id } = useParams()
   const job = getJob(id)
+  const [applying, setApplying] = useState(false)
+  const [saved, setSaved] = useState(false)
 
   if (!job) {
     return (
@@ -33,7 +37,7 @@ export default function JobDetail() {
               <span className="flex items-center gap-1"><CurrencyDollarIcon className="w-4 h-4" />{job.salary}</span>
             </div>
           </div>
-          <button className="btn-primary hidden sm:block">Apply now</button>
+          <button type="button" onClick={() => setApplying(true)} className="btn-primary hidden sm:block">Apply now</button>
         </div>
         <div className="flex flex-wrap gap-1.5 mt-4">
           {job.tags.map((t) => (
@@ -72,8 +76,8 @@ export default function JobDetail() {
             <ul className="space-y-2 text-sm text-alibaba-gray-600">
               {job.perks.map((p) => <li key={p} className="flex gap-2"><span className="text-alibaba-orange">•</span>{p}</li>)}
             </ul>
-            <button className="btn-primary w-full mt-4">Apply now</button>
-            <button className="btn-secondary w-full mt-2">Save job</button>
+            <button type="button" onClick={() => setApplying(true)} className="btn-primary w-full mt-4">Apply now</button>
+            <button type="button" onClick={() => setSaved((v) => !v)} className="btn-secondary w-full mt-2">{saved ? 'Saved' : 'Save job'}</button>
           </div>
           <div className="card text-sm text-alibaba-gray-500">
             <p className="font-medium text-alibaba-gray-700 mb-1">{job.company}</p>
@@ -81,6 +85,7 @@ export default function JobDetail() {
           </div>
         </aside>
       </div>
+      {applying && <ApplyModal job={job} onClose={() => setApplying(false)} />}
     </div>
   )
 }

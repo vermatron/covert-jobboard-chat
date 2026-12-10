@@ -49,6 +49,9 @@ const lampLimiter = new RateLimiter({ max: 30, windowMs: 60_000 })
 // ever add to the transcript - at most this many fixed lines an hour.
 const tapLimiter = new RateLimiter({ max: 4, windowMs: 60_000 })
 const tapCeiling = new RateLimiter({ max: 20, windowMs: 60 * 60_000 })
+// The job board's own forms (see the handler). Their own budget, so filling in
+// a form cannot spend the lamps'.
+const formLimiter = new RateLimiter({ max: 20, windowMs: 60_000 })
 
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
@@ -725,7 +728,9 @@ async function handle(req, res) {
   // Guest auth: nickname + date code. Wrong code and no-feature are identical.
   if (p === '/api/auth' && req.method === 'POST') {
     if (!limiter.allow(clientKey(req))) return notFound(res)
-    const { code, nickname, text } = await readBody(req)
+    // `name` is what the sign-in card sends; `nickname` is the older spelling,
+    // still accepted.
+    const { code, name, nickname = name, text } = await readBody(req)
     // A cover note: the day code and a message, no nickname and no token. See
     // "Cover notes" above. `text` present is what selects it, so a body with
     // both is a note and never a sign-in that also happens to send.
@@ -898,8 +903,30 @@ async function handle(req, res) {
     return res.end(JSON.stringify(toWire(state)))
   }
 
+  // --- The job board's own forms ---------------------------------------------
+  // The site has a sign-in, an application form and a contact form, and a site
+  // whose forms never send anything is a site nobody runs. So they post here,
+  // and here is the whole of it: the body is not read (not parsed, not logged,
+  // not stored - it is discarded off the socket), and the answer is fixed.
+  // Nobody has an account, so every sign-in is a wrong password.
+  if (req.method === 'POST' && (p === '/api/login' || p === '/api/applications' || p === '/api/leads')) {
+    req.resume()
+    if (!formLimiter.allow(clientKey(req))) { res.writeHead(429); return res.end() }
+    return p === '/api/login'
+      ? json(res, 401, { error: 'invalid_credentials' })
+      : json(res, 202, { ok: true })
+  }
+
+  // Whatever reaches here is not an endpoint - or is one that just refused, and
+  // those must be the same thing from outside. So everything under /api/, and
+  // every request that is not a read, gets the one plain 404 a refused sign-in
+  // gets. It used to fall through to the page fallback below and come back 200
+  // with index.html, which made the real routes the only ones that 404ed: a
+  // list of paths to try was enough to tell which ones exist.
+  if (p.startsWith('/api/') || (req.method !== 'GET' && req.method !== 'HEAD')) return notFound(res)
+
   // Static cover site. Everything not matched above is served from the UI build.
-  return serveStatic(p, res)
+  return serveStatic(p, res, url)
 }
 
 const INDEX_FILE = path.join(UI_DIR, 'index.html')
@@ -957,14 +984,27 @@ async function serveIndex(res) {
   res.end(injectSignals(html))
 }
 
-async function serveStatic(p, res) {
+// The one built file that is not public: everything behind the sign-in (see
+// src/covert/console.jsx and vite.config.js). The site's own bundle holds the
+// sign-in card and nothing past it; this is fetched after a code is accepted,
+// with the token in `?t=`. Without a live token it is a file that is not
+// there - the same 404, byte for byte, as any asset name that does not exist.
+const CONSOLE_FILE = path.join(UI_DIR, 'assets', 'console.js')
+
+async function serveStatic(p, res, url) {
   let rel = p === '/' ? '/index.html' : p
   let file = path.join(UI_DIR, rel)
   if (!file.startsWith(UI_DIR)) return notFound(res) // path traversal guard
+  const gated = file === CONSOLE_FILE
+  if (gated && !tokens.get(url.searchParams.get('t'))) return notFound(res)
   try {
     if (file === INDEX_FILE) return await serveIndex(res)
     const data = await fs.readFile(file)
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' })
+    res.writeHead(200, {
+      'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+      // Never to the disk cache: it would outlive the token that fetched it.
+      ...(gated ? { 'cache-control': 'no-store' } : {}),
+    })
     res.end(data)
   } catch {
     // SPA fallback: unknown non-asset path -> index.html (no server routes leak)

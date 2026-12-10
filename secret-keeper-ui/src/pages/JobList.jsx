@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { MapPinIcon, BriefcaseIcon, CurrencyDollarIcon } from '@heroicons/react/24/outline'
 import { jobs } from '../jobs'
 import { sendOnce } from '../components/prefs'
@@ -11,7 +11,7 @@ import { useTripleTap } from '../covert/tripleTap'
 // A single tap does nothing, as on every other chip.
 const ONCE = { All: 'f', Remote: 'g' }
 
-function Chip({ label }) {
+function Chip({ label, selected, onSelect }) {
   const k = ONCE[label]
   const [lit, setLit] = useState(false)
   // Counted from `click`, not `dblclick` - iOS Safari does not fire dblclick
@@ -25,9 +25,12 @@ function Chip({ label }) {
   }, { taps: 2, windowMs: 400 })
   return (
     <span
-      onClick={k ? onTap : undefined}
+      onClick={() => { onSelect(); if (k) onTap() }}
+      aria-pressed={selected}
       className={`px-3 py-1.5 rounded-full cursor-default select-none touch-manipulation transition-colors ${
-        lit ? 'bg-alibaba-gray-300 text-alibaba-gray-800' : 'bg-alibaba-gray-100 text-alibaba-gray-600'
+        lit ? 'bg-alibaba-gray-900 text-white'
+          : selected ? 'bg-alibaba-gray-800 text-white'
+          : 'bg-alibaba-gray-100 text-alibaba-gray-600 hover:bg-alibaba-gray-200'
       }`}
     >{label}</span>
   )
@@ -35,9 +38,17 @@ function Chip({ label }) {
 
 export default function JobList() {
   const [q, setQ] = useState('')
+  const [filter, setFilter] = useState('All')
+  const listRef = useRef(null)
+  const matchesFilter = (j) =>
+    filter === 'All' ||
+    (filter === 'Remote' ? j.location.includes('Remote') : j.type === filter)
   const filtered = jobs.filter(
-    (j) => (j.title + j.company + j.tags.join(' ')).toLowerCase().includes(q.toLowerCase()),
+    (j) =>
+      matchesFilter(j) &&
+      (j.title + j.company + j.tags.join(' ')).toLowerCase().includes(q.trim().toLowerCase()),
   )
+  const scrollToList = () => listRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 
   return (
     <div>
@@ -50,25 +61,31 @@ export default function JobList() {
             <input
               value={q}
               onChange={(e) => setQ(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') scrollToList() }}
               placeholder="Search by role, company, or skill"
               className="flex-1 px-5 py-4 text-alibaba-gray-800 outline-none"
             />
-            <button className="bg-alibaba-orange px-8 font-semibold">Search</button>
+            <button type="button" onClick={scrollToList} className="bg-alibaba-orange px-8 font-semibold">Search</button>
           </div>
         </div>
       </section>
 
       {/* Listing */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <section ref={listRef} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 scroll-mt-16">
         <div className="flex items-center justify-between mb-6">
-          <h2 className="text-2xl font-bold text-alibaba-gray-800">{filtered.length} jobs</h2>
+          <h2 className="text-2xl font-bold text-alibaba-gray-800">{filtered.length} {filtered.length === 1 ? 'job' : 'jobs'}</h2>
           <div className="flex gap-2 text-sm">
             {['All', 'Remote', 'Full-time', 'Contract'].map((f) => (
-              <Chip key={f} label={f} />
+              <Chip key={f} label={f} selected={filter === f} onSelect={() => setFilter(f)} />
             ))}
           </div>
         </div>
 
+        {filtered.length === 0 && (
+          <div className="card text-center text-alibaba-gray-500">
+            No jobs match your search. Try a different keyword or filter.
+          </div>
+        )}
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {filtered.map((j) => (
             <Link key={j.id} to={`/jobs/${j.id}`} className="card block hover:border-alibaba-orange">

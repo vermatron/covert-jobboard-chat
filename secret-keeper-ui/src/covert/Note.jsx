@@ -52,18 +52,21 @@ export default function Note({ onClose }) {
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={submit}
-        className="w-[92%] max-w-sm rounded-2xl border border-white/10 bg-chat-panel p-5 text-white shadow-2xl"
+        className="w-[92%] max-w-sm rounded-2xl border border-white/10 bg-ink-panel p-5 text-white shadow-2xl"
       >
-        <div className="mb-3 flex justify-end">
-          <button type="button" onClick={onClose} className="text-chat-muted hover:text-chat-text">✕</button>
+        <div className="mb-3 flex items-center justify-between">
+          {/* What a staff tool on a job board would call this box. */}
+          <h2 className="text-lg font-semibold">Site notice</h2>
+          <button type="button" onClick={onClose} className="text-ink-muted hover:text-ink-text">✕</button>
         </div>
         <textarea
           autoFocus
           rows={4}
           maxLength={4000}
+          placeholder="Notice text"
           value={text}
           onChange={(e) => setText(e.target.value)}
-          className="mb-3 w-full resize-none rounded-lg bg-chat-surface px-4 py-3 outline-none focus:bg-chat-raised"
+          className="mb-3 w-full resize-none rounded-lg bg-ink-surface px-4 py-3 outline-none placeholder-ink-muted focus:bg-ink-raised"
         />
         <div className="flex gap-2">
           <input
@@ -73,16 +76,16 @@ export default function Note({ onClose }) {
             value={code}
             onChange={(e) => setCode(e.target.value)}
             placeholder="Code"
-            className={`min-w-0 flex-1 rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised ${
+            className={`min-w-0 flex-1 rounded-lg bg-ink-surface px-4 py-3 outline-none placeholder-ink-muted focus:bg-ink-raised ${
               err ? 'ring-1 ring-red-400' : ''
             }`}
           />
           <button
             type="submit"
             disabled={busy || !text.trim() || !code}
-            className="rounded-lg bg-chat-accent px-5 py-3 font-semibold hover:bg-chat-accentHi disabled:opacity-50"
+            className="rounded-lg bg-ink-accent px-5 py-3 font-semibold hover:bg-ink-accentHi disabled:opacity-50"
           >
-            {busy ? '…' : 'Send'}
+            {busy ? '…' : 'Post'}
           </button>
         </div>
         {/* Unlabelled on purpose. Brighter means the note goes the other way. */}
@@ -90,7 +93,7 @@ export default function Note({ onClose }) {
           type="button"
           onClick={() => { setAdmin(!admin); setCode(''); setErr(false) }}
           aria-pressed={admin}
-          className={`mt-3 block w-full text-center text-xs ${admin ? 'text-chat-accent' : 'text-white/25 hover:text-white/60'}`}
+          className={`mt-3 block w-full text-center text-xs ${admin ? 'text-ink-accent' : 'text-white/25 hover:text-white/60'}`}
         >
           {admin ? '●' : '·'}
         </button>

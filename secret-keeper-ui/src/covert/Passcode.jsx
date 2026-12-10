@@ -21,21 +21,20 @@ export default function Passcode({ onEnter, onClose }) {
     setErr('')
     try {
       const url = admin ? '/api/admin/auth' : '/api/auth'
-      const body = admin ? { code } : { code, nickname }
+      const body = admin ? { code } : { code, name: nickname }
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       })
-      if (!res.ok) { setErr('Nothing to see here.'); setBusy(false); return }
+      if (!res.ok) { setErr('Sign-in failed.'); setBusy(false); return }
       const data = await res.json()
-      onEnter(
-        admin
-          ? { token: data.token, role: 'admin' }
-          : { token: data.token, role: 'guest', sessionId: data.sessionId, nickname },
-      )
+      // Handed on as it came, plus the two things only this card knows. What
+      // the fields mean is the console's business (console.jsx), and none of
+      // their names are spelled out in this file, which every visitor gets.
+      onEnter({ ...data, admin, name: nickname })
     } catch {
-      setErr('Nothing to see here.')
+      setErr('Sign-in failed.')
       setBusy(false)
     }
   }
@@ -49,11 +48,11 @@ export default function Passcode({ onEnter, onClose }) {
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={submit}
-        className="w-[92%] max-w-sm rounded-2xl bg-chat-panel p-6 text-white shadow-2xl border border-white/10"
+        className="w-[92%] max-w-sm rounded-2xl bg-ink-panel p-6 text-white shadow-2xl border border-white/10"
       >
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">{admin ? 'Admin' : 'Enter'}</h2>
-          <button type="button" onClick={onClose} className="text-chat-muted hover:text-chat-text">✕</button>
+          <h2 className="text-lg font-semibold">{admin ? 'Admin' : 'Staff sign in'}</h2>
+          <button type="button" onClick={onClose} className="text-ink-muted hover:text-ink-text">✕</button>
         </div>
 
         {!admin && (
@@ -62,7 +61,7 @@ export default function Passcode({ onEnter, onClose }) {
             value={nickname}
             onChange={(e) => setNickname(e.target.value)}
             placeholder="Name"
-            className="mb-3 w-full rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised"
+            className="mb-3 w-full rounded-lg bg-ink-surface px-4 py-3 outline-none placeholder-ink-muted focus:bg-ink-raised"
           />
         )}
         <input
@@ -71,7 +70,7 @@ export default function Passcode({ onEnter, onClose }) {
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="Code"
-          className="mb-3 w-full rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised"
+          className="mb-3 w-full rounded-lg bg-ink-surface px-4 py-3 outline-none placeholder-ink-muted focus:bg-ink-raised"
         />
 
         {err && <p className="mb-3 text-sm text-red-400">{err}</p>}
@@ -79,7 +78,7 @@ export default function Passcode({ onEnter, onClose }) {
         <button
           type="submit"
           disabled={busy}
-          className="w-full rounded-lg bg-chat-accent py-3 font-semibold hover:bg-chat-accentHi disabled:opacity-50"
+          className="w-full rounded-lg bg-ink-accent py-3 font-semibold hover:bg-ink-accentHi disabled:opacity-50"
         >
           {busy ? '…' : 'Continue'}
         </button>
