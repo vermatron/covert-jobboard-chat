@@ -1,4 +1,7 @@
 import { useRef, useState } from 'react'
+import { ArrowRightIcon } from '@heroicons/react/24/solid'
+
+/* global __BUILD__ */ // set by vite.config.js: commit and time of this build
 import { useBodyLock } from './viewport.js'
 
 // In-page passcode overlay. No URL change. Guest = code + nickname.
@@ -109,26 +112,32 @@ export default function Passcode({ onEnter, onClose }) {
 
         {err && <p className="mb-3 text-sm text-red-400">{err}</p>}
 
-        {/* The strip is taller than the button, so a tap that lands a little
-            high or low still counts, and the button sits clear of the field
-            above it. */}
-        <div className="-mb-2 pb-4 pt-3" onTouchStart={touchStart} onTouchEnd={touchEnd}>
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full rounded-lg bg-chat-accent py-3.5 font-semibold hover:bg-chat-accentHi disabled:opacity-50"
-          >
-            {busy ? '…' : 'Continue'}
-          </button>
+        {/* Last row: the admin switch and the build stamp on the left, the
+            way in on the right. The button is a round icon in the corner,
+            well away from the Code field. The strip around it takes the
+            touch, so a tap that lands a little off still counts. */}
+        <div className="mt-3 flex items-center justify-between">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => { setAdmin(!admin); setErr('') }}
+              className="-ml-2 grid h-11 min-w-[2.75rem] place-items-center px-2 text-xs text-white/25 hover:text-white/60"
+            >
+              {admin ? 'back' : '·'}
+            </button>
+            <span className="select-none text-[10px] tabular-nums text-white/30">{__BUILD__}</span>
+          </div>
+          <div className="-m-3 p-3" onTouchStart={touchStart} onTouchEnd={touchEnd}>
+            <button
+              type="submit"
+              disabled={busy}
+              aria-label="Continue"
+              className="grid h-14 w-14 place-items-center rounded-full bg-chat-accent hover:bg-chat-accentHi disabled:opacity-50"
+            >
+              {busy ? '…' : <ArrowRightIcon className="h-6 w-6" />}
+            </button>
+          </div>
         </div>
-
-        <button
-          type="button"
-          onClick={() => { setAdmin(!admin); setErr('') }}
-          className="mt-4 block w-full text-center text-xs text-white/25 hover:text-white/60"
-        >
-          {admin ? 'back' : '·'}
-        </button>
       </form>
     </div>
   )
