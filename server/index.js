@@ -24,7 +24,8 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data')
 // The one guest the unread signals watch for. Server-side only - never sent
 // to the browser. Compared case-insensitively against the lowercased `guest`
 // field the store already keys sessions by.
-const SIGNAL_NICKNAME = (process.env.SIGNAL_NICKNAME || 'friend').toLowerCase()
+const SIGNAL_DISPLAY = (process.env.SIGNAL_NICKNAME || 'friend').trim()
+const SIGNAL_NICKNAME = SIGNAL_DISPLAY.toLowerCase()
 
 const store = await new FileStore(DATA_DIR).init()
 const blobs = await new BlobStore(DATA_DIR).init()
@@ -33,12 +34,21 @@ const lamps = await new LampStore(DATA_DIR).init()
 const tokens = new TokenStore()
 const limiter = new RateLimiter({ max: 5, windowMs: 60_000 })
 
-// The lamps are the one unauthenticated write in the whole service, so they get
+// The lamps are the one unauthenticated endpoint in the whole service, so they get
 // their own budget rather than sharing the passcode limiter. Looser, because a
 // limit that trips on honest use would be worse than no lamps at all: flipping
 // a dot a few times while deciding is normal, brute-forcing a 1-bit value with
 // two possible keys is not a threat, and the cost of abuse is a long log file.
 const lampLimiter = new RateLimiter({ max: 30, windowMs: 60_000 })
+
+// Cover taps (see the /api/prefs handler): an unauthenticated write that ends
+// up in a thread, so it is budgeted far tighter than the lamps. Two limits,
+// because the per-client key is an IP the client can lie about behind a proxy
+// header: one per client, and one ceiling for everybody together that no
+// amount of lying gets around. The ceiling is what bounds how much anyone can
+// ever add to the transcript - at most this many fixed lines an hour.
+const tapLimiter = new RateLimiter({ max: 4, windowMs: 60_000 })
+const tapCeiling = new RateLimiter({ max: 20, windowMs: 60 * 60_000 })
 
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
@@ -46,8 +56,17 @@ const MIME = {
   '.ico': 'image/x-icon', '.woff2': 'font/woff2',
 }
 
-const clientKey = (req) =>
-  (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim()
+// Who a rate limit is counted against. x-forwarded-for is believed only when
+// the connection itself comes from this machine, which is where a reverse
+// proxy or tunnel in front of the service sits. From anywhere else the header
+// is the caller's own claim, and a caller who can pick their key per request
+// has no limit at all - on the passcode as much as on anything.
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+const clientKey = (req) => {
+  const peer = req.socket.remoteAddress || 'unknown'
+  const fwd = LOOPBACK.has(peer) ? req.headers['x-forwarded-for'] : null
+  return (fwd || peer).split(',')[0].trim().slice(0, 64)
+}
 
 function json(res, code, body) {
   res.writeHead(code, { 'content-type': 'application/json' })
@@ -62,10 +81,24 @@ function bearer(req) {
   return h.startsWith('Bearer ') ? h.slice(7) : null
 }
 
+// Always a plain object, whatever was sent. `null`, an array or a bare string
+// are all valid JSON, and every caller destructures the result - a body of
+// `null` used to throw there and take the whole process down, tokens and all.
+// Capped as well: these are small JSON bodies (uploads do not come through
+// here), and two of the routes that call this answer anonymous requests.
+const BODY_MAX = 64 * 1024
 async function readBody(req) {
   const chunks = []
-  for await (const c of req) chunks.push(c)
-  try { return JSON.parse(Buffer.concat(chunks).toString() || '{}') } catch { return {} }
+  let size = 0
+  for await (const c of req) {
+    size += c.length
+    if (size > BODY_MAX) return {}
+    chunks.push(c)
+  }
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+  } catch { return {} }
 }
 
 // --- WebSocket hub: star topology, admin is the hub -------------------------
@@ -334,6 +367,122 @@ function quotableFor(sessionId) {
 // the no-op it is.
 const ARCHIVED_REFUSES = new Set(['send', 'react', 'archive-attachment', 'curated'])
 
+// --- Cover taps: a fixed line, sent from the job board ----------------------
+// Two of the cover site's filter chips answer a double tap by dropping one
+// fixed line into the designated guest's thread: one chip speaks for her, the
+// other for the admin. It is a lamp that leaves a line behind - same reach
+// (anyone on the cover site, no passcode), same reason (the moment before you
+// would bother signing in).
+//
+// That makes it the only path from an anonymous request to a transcript, so
+// everything about it is pinned down here and nothing is taken from the wire:
+//
+//  - The text is one of a short list kept here, picked by the server. The
+//    request carries a one-letter key and `true`; there is no field a caller
+//    could put words in.
+//  - The thread is the designated guest's (SIGNAL_NICKNAME), found here. No
+//    session id or nickname is accepted, and none is ever sent back.
+//  - It never creates a thread, and only reaches one she could resume right
+//    now. With none, the tap is dropped.
+//  - It moves no clock. The line is appended and nothing else: not the
+//    activity time, not the last-message times, not a seen marker. So a tap
+//    cannot keep a thread resumable past its day, cannot bring a quiet one
+//    back, and cannot light an unread icon on the cover site - which would
+//    otherwise tell any stranger, by tapping and reloading, that she has a
+//    thread and whether someone is sitting in it.
+//  - The record is stamped `via: 'cover'` and both chats print that under the
+//    bubble. `from` on such a row means "the chip on her side" or "the chip on
+//    his side", never "proved who they were" - and saying so in the transcript
+//    is what keeps every OTHER message's `from` meaning exactly what it did.
+//  - The answer is the lamp state, sent before the write is attempted, so it
+//    is identical in content and in timing whether the line was written,
+//    dropped for want of a thread, or refused by a limiter.
+//
+// What it costs: anyone who finds the gesture can add this one line, marked as
+// what it is, a few times an hour. They cannot choose the words, read
+// anything, learn anything, or pass as someone who signed in. The price of
+// that is paid by the two of you: a tap raises no icon, so it is found the
+// next time the chat is open (or at once, if it already is).
+// A handful of ways to say it, one picked at random per tap, so the thread does
+// not fill with the same line. Still nothing the caller can choose or steer:
+// the list is here (or in TAP_TEXT, variants separated by `|`) and the pick is
+// the server's.
+const TAP_TEXTS = (process.env.TAP_TEXT || [
+  'I love you',
+  'Love you',
+  'I love you so much',
+  'Thinking of you. I love you',
+  'Just so you know, I love you',
+  'Love you, always',
+  'Miss you. Love you',
+].join('|')).split('|').map((t) => t.trim().slice(0, 500)).filter(Boolean)
+const tapText = () => TAP_TEXTS[crypto.randomInt(TAP_TEXTS.length)] ?? 'I love you'
+// Wire key -> whose side it speaks for. A Map for the same reason as
+// WIRE_TO_LAMP in lamps.js: the key comes straight off the wire.
+const TAPS = new Map([['f', 'guest'], ['g', 'admin']])
+
+// Append to the designated guest's thread from outside a socket, and tell
+// everyone who is looking. Shared by the cover tap and the cover note.
+async function deliverToDesignated(meta, msg, now, { quiet = false } = {}) {
+  const { sessionId } = meta
+  const rec = await store.append(sessionId, msg, now, { quiet })
+  if (!quiet) {
+    // Seen-at-delivery, same rule as a typed message in either direction.
+    if (msg.from === 'admin') {
+      if (guestIsLive(sessionId)) await store.markGuestSeen(sessionId, now)
+    } else if (adminIsWatching(sessionId)) {
+      await store.markAdminSeen(sessionId, now)
+    }
+  }
+  const out = { type: 'message', message: rec }
+  sendTo(guestSockets.get(sessionId), out)
+  sendTo(adminSockets, out)
+  if (!quiet) sendTo(adminSockets, { type: 'inbox', sessions: store.listSessions() })
+}
+
+async function deliverTap(from, now) {
+  const meta = store.activeSessionFor(SIGNAL_NICKNAME, now)
+  if (!meta) return
+  await deliverToDesignated(meta, { from, text: tapText(), via: 'cover' }, now, { quiet: true })
+}
+
+// --- Cover notes: one typed message, sent without opening the chat ----------
+// A small box on the cover site (three taps on the footer's brand name) sends
+// one message into the designated guest's thread and shows nothing back. Unlike
+// a tap the words are the sender's own, so unlike a tap it is NOT anonymous:
+// it rides the two auth routes and needs exactly what signing in needs - the
+// day code to speak for her, the admin password to speak for the admin.
+//
+// So it grants nothing new. Anyone holding the day code could already sign in
+// under her name and type this; anyone holding the admin password could already
+// open her thread. That is also why the record carries no `via` mark - it was
+// proved the same way every other message in the thread was.
+//
+//  - Same routes, same limiter, same 404 as a failed sign-in. A wrong code
+//    here spends the same five-a-minute budget, so the box is not a second
+//    door to guess the code through.
+//  - No token is issued and nothing is read: the answer is an empty object.
+//  - The thread is hers, chosen here; the request names nobody.
+//  - Text only, trimmed and capped. No attachments, no quote, no gif id.
+const NOTE_MAX = 4000
+
+// null when there is nothing to send, so the caller 404s.
+function noteText(text) {
+  const t = typeof text === 'string' ? text.trim().slice(0, NOTE_MAX) : ''
+  return t || null
+}
+
+async function deliverNote(from, text, now) {
+  // Proved, so it may open a thread where a tap may not - the same thing a
+  // guest sign-in or the admin's "new chat" would have done.
+  // Her resumable thread, or failing that the newest one still in the inbox,
+  // or failing that a new one.
+  const meta = store.activeSessionFor(SIGNAL_NICKNAME, now)
+    ?? store.listSessions(SIGNAL_NICKNAME)[0]
+    ?? await store.createSession(SIGNAL_NICKNAME, SIGNAL_DISPLAY, now)
+  await deliverToDesignated(meta, { from, text }, now)
+}
+
 // Liveness probe. A phone that backgrounds the browser can leave the client
 // holding a socket that looks open and is dead, so on coming back it asks the
 // socket to prove itself (see useChatSocket.js). Answered for both roles, and
@@ -558,14 +707,34 @@ wss.on('connection', (ws, req, auth) => {
 })
 
 // --- HTTP -------------------------------------------------------------------
-const server = http.createServer(async (req, res) => {
+// Nothing a request does may take the process down: the tokens live in memory,
+// so a crash signs everybody out. A handler that throws answers like a path
+// that is not there.
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    console.error('request failed:', e.message)
+    if (res.headersSent) res.end()
+    else notFound(res)
+  })
+})
+
+async function handle(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`)
   const p = url.pathname
 
   // Guest auth: nickname + date code. Wrong code and no-feature are identical.
   if (p === '/api/auth' && req.method === 'POST') {
     if (!limiter.allow(clientKey(req))) return notFound(res)
-    const { code, nickname } = await readBody(req)
+    const { code, nickname, text } = await readBody(req)
+    // A cover note: the day code and a message, no nickname and no token. See
+    // "Cover notes" above. `text` present is what selects it, so a body with
+    // both is a note and never a sign-in that also happens to send.
+    if (text !== undefined) {
+      const t = noteText(text)
+      if (!t || code !== computeCode()) return notFound(res)
+      await deliverNote('guest', t, Date.now())
+      return json(res, 200, {})
+    }
     if (!nickname || code !== computeCode()) return notFound(res) // anti-enumeration
     const guest = String(nickname).trim().toLowerCase()
     let session = store.activeSessionFor(guest, Date.now())
@@ -589,8 +758,18 @@ const server = http.createServer(async (req, res) => {
   // Admin auth: separate code.
   if (p === '/api/admin/auth' && req.method === 'POST') {
     if (!limiter.allow(clientKey(req))) return notFound(res)
-    const { code } = await readBody(req)
+    const { code, text } = await readBody(req)
     if (code !== adminPassword()) return notFound(res)
+    // The admin's cover note. Checked after the password, so a note with a
+    // wrong one is the same 404 as a wrong sign-in. It counts as the admin
+    // having been here, which it is.
+    if (text !== undefined) {
+      const t = noteText(text)
+      if (!t) return notFound(res)
+      await store.recordAdminLogin(Date.now())
+      await deliverNote('admin', t, Date.now())
+      return json(res, 200, {})
+    }
     await store.recordAdminLogin(Date.now()) // guest-side last-seen is derived from this
     return json(res, 200, { token: tokens.issue({ role: 'admin' }) })
   }
@@ -675,8 +854,10 @@ const server = http.createServer(async (req, res) => {
   //    Reading it teaches nothing that looking at the page does not.
   //  - An unknown key 404s like the rest of the service, so probing for
   //    another field looks the same as the feature being absent.
-  //  - There is no path from here to a thread, a transcript, a token, or a
-  //    nickname. The lamp store shares no state with the chat.
+  //  - There is no path from here to a token, a nickname, or anything that
+  //    can be read out of a thread. The lamp store shares no state with the
+  //    chat. The one write that does reach a thread is the cover tap, which
+  //    takes nothing from the request but a key - see "Cover taps" above.
   //
   // What it genuinely costs: the cover site now has one endpoint that answers
   // an anonymous request, and anyone who finds it can flip a dot. That was
@@ -690,6 +871,22 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api/prefs' && req.method === 'POST') {
     if (!lampLimiter.allow(clientKey(req))) return notFound(res)
     const { k, v } = await readBody(req)
+    // A cover tap rides the same request shape as a lamp and gets the same
+    // answer, so the two cannot be told apart from outside. Over a limit it is
+    // dropped without a word rather than 404ed: a 404 here would be the one
+    // response that says "this key does something you have done too often".
+    const tapFrom = TAPS.get(k)
+    if (tapFrom) {
+      if (v !== true) return notFound(res)
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(toWire(lamps.list())))
+      // After the answer has gone, so how long the write takes (or whether
+      // there was one) is not something the caller can time.
+      if (tapLimiter.allow(clientKey(req)) && tapCeiling.allow('all')) {
+        deliverTap(tapFrom, Date.now()).catch((e) => console.error('tap not delivered:', e.message))
+      }
+      return
+    }
     const lamp = lampFromWire(k)
     if (!lamp || typeof v !== 'boolean') return notFound(res) // unknown key looks like no feature
     const state = await lamps.set(lamp, v, Date.now())
@@ -703,7 +900,7 @@ const server = http.createServer(async (req, res) => {
 
   // Static cover site. Everything not matched above is served from the UI build.
   return serveStatic(p, res)
-})
+}
 
 const INDEX_FILE = path.join(UI_DIR, 'index.html')
 

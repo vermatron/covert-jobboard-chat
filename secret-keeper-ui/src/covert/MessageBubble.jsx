@@ -106,6 +106,10 @@ export function MessageBubble({
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <span className="text-[10px] text-white/55">{fmt(m.ts)}</span>
+          {/* Sent by a double tap on the cover site, where nobody signs in: the
+              server stamps it, and the bubble says so, because this is the one
+              kind of message whose sender was never proved. */}
+          {m.via === 'cover' && <span className="text-[10px] italic text-white/55">from the front page</span>}
           <ReactionBar
             reactions={m.reactions}
             self={self}

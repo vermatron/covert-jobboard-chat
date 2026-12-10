@@ -25,7 +25,7 @@ import { useTripleTap } from '../covert/tripleTap'
 const mailWaiting = readSignal('x-a')  // search icon
 const unopened = readSignal('x-b')     // briefcase icon
 
-export default function Layout({ children, onSecret }) {
+export default function Layout({ children, onSecret, onNote }) {
   const location = useLocation()
   const [prefs, togglePref] = usePrefs()
   const red = prefs.red
@@ -92,7 +92,8 @@ export default function Layout({ children, onSecret }) {
       <footer className="bg-alibaba-gray-800 text-white mt-16">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-2 md:grid-cols-4 gap-8">
           <div>
-            <h3 className="text-lg font-bold mb-4">Rolefinder</h3>
+            {/* hidden trigger: the brand name. 3 clicks (onNote). */}
+            <h3 onClick={onNote} className="text-lg font-bold mb-4 cursor-default select-none touch-manipulation">Rolefinder</h3>
             <p className="text-alibaba-gray-400 text-sm">Where great people meet great teams.</p>
           </div>
           {['For Candidates', 'For Employers', 'Company'].map((h) => (

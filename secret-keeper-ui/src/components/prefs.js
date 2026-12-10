@@ -79,3 +79,15 @@ export function usePrefs() {
 
   return [state, toggle]
 }
+
+// One-shot keys on the same endpoint: nothing to hold, nothing to render. Two
+// of the job list's filter chips send one on a double tap (see JobList.jsx and
+// "Cover taps" in server/index.js). Fire and forget - the answer is the same
+// whatever the server did with it, so there is nothing here to learn from it.
+export function sendOnce(k) {
+  fetch(PREFS_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ k, v: true }),
+  }).catch(() => {})
+}
