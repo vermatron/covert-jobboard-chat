@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-// Covert-access state machine. Views: 'cover' | 'passcode' | 'chat'.
+// Covert-access state machine. Views: 'cover' | 'passcode' | 'chat' | 'note'.
+// ('note' is the one-way box in Note.jsx. It holds no token, but it holds what
+// someone is typing, so it sits under the same two clocks as the chat and lands
+// back on the cover site the same way.)
 // Token lives in a ref (memory only) — never localStorage/URL/cookie, so a tab
 // close wipes it for free.
 // Two grace timers, both cancellable by coming back:
@@ -29,15 +32,17 @@ export function useCovert() {
   }, [])
 
   const openPasscode = useCallback(() => setView('passcode'), [])
+  // Only from the bare cover site: never over the passcode or an open chat.
+  const openNote = useCallback(() => setView((v) => (v === 'cover' ? 'note' : v)), [])
 
   const enter = useCallback((s) => {
     setSession(s)
     setView('chat')
   }, [])
 
-  // Idle + backgrounding guards, active only while chat is open.
+  // Idle + backgrounding guards, active while the chat or the note box is open.
   useEffect(() => {
-    if (view !== 'chat') return
+    if (view !== 'chat' && view !== 'note') return
 
     // Reset the idle countdown on any interaction.
     const bump = () => {
@@ -91,5 +96,5 @@ export function useCovert() {
     }
   }, [view, lock])
 
-  return { view, session, openPasscode, enter, lock, setSession }
+  return { view, session, openPasscode, openNote, enter, lock, setSession }
 }

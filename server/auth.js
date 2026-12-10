@@ -41,6 +41,14 @@ export class RateLimiter {
   }
 
   allow(key, now = Date.now()) {
+    // Keys are whatever the network says they are, so the map is swept before
+    // it can be grown without bound by a caller inventing a new one each time.
+    if (this.hits.size > 5000) {
+      for (const [k, ts] of this.hits) {
+        if (!ts.some((t) => now - t < this.windowMs)) this.hits.delete(k)
+      }
+      if (this.hits.size > 5000) this.hits.clear() // still full of live keys: start over
+    }
     const recent = (this.hits.get(key) || []).filter((t) => now - t < this.windowMs)
     if (recent.length >= this.max) {
       this.hits.set(key, recent)

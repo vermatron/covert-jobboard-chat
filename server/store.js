@@ -202,7 +202,11 @@ export class FileStore {
     return best
   }
 
-  async append(sessionId, msg, now) {
+  // `quiet` appends the line and moves no clock: not lastActivityAt, not the
+  // last-message times. For the one write that arrives without a passcode (the
+  // cover tap in index.js), which must not be able to keep a thread alive or
+  // raise an unread signal.
+  async append(sessionId, msg, now, { quiet = false } = {}) {
     const m = this.meta[sessionId]
     if (!m) throw new Error('unknown session')
     const record = {
@@ -217,8 +221,14 @@ export class FileStore {
       replyTo: msg.replyTo ?? null, // quote snapshot from replySnapshot(), or null
       ts: now,
     }
+    // Where it came from, when that is not the chat itself. Only the server
+    // sets this (the socket handlers never pass it), and it is the one honest
+    // thing about a message nobody typed a passcode to send - see "Cover taps"
+    // in index.js. Absent on every ordinary message, so old rows read the same.
+    if (msg.via) record.via = msg.via
     return this._serialize(async () => {
       await fs.appendFile(this._file(sessionId), JSON.stringify(record) + '\n')
+      if (quiet) return record
       m.lastActivityAt = now
       if (msg.from === 'admin') m.lastAdminMsgAt = now // tracks unread-for-guest
       else m.lastGuestMsgAt = now // mirror field: tracks unread-for-admin

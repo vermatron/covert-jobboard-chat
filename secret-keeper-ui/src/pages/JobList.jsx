@@ -2,6 +2,36 @@ import { Link } from 'react-router-dom'
 import { useState } from 'react'
 import { MapPinIcon, BriefcaseIcon, CurrencyDollarIcon } from '@heroicons/react/24/outline'
 import { jobs } from '../jobs'
+import { sendOnce } from '../components/prefs'
+// The gesture only - nothing chat-related comes with it.
+import { useTripleTap } from '../covert/tripleTap'
+
+// Two of the filter chips answer a double tap, and what they send is a bare
+// one-letter key: what it means lives on the server and nowhere in this bundle.
+// A single tap does nothing, as on every other chip.
+const ONCE = { All: 'f', Remote: 'g' }
+
+function Chip({ label }) {
+  const k = ONCE[label]
+  const [lit, setLit] = useState(false)
+  // Counted from `click`, not `dblclick` - iOS Safari does not fire dblclick
+  // reliably on a tap (same reason as the heart in MessageBubble).
+  const onTap = useTripleTap(() => {
+    sendOnce(k)
+    // The chip darkens for a moment, the way a filter being picked would. It
+    // says the tap registered, not what came of it - the page is never told.
+    setLit(true)
+    setTimeout(() => setLit(false), 600)
+  }, { taps: 2, windowMs: 400 })
+  return (
+    <span
+      onClick={k ? onTap : undefined}
+      className={`px-3 py-1.5 rounded-full cursor-default select-none touch-manipulation transition-colors ${
+        lit ? 'bg-alibaba-gray-300 text-alibaba-gray-800' : 'bg-alibaba-gray-100 text-alibaba-gray-600'
+      }`}
+    >{label}</span>
+  )
+}
 
 export default function JobList() {
   const [q, setQ] = useState('')
@@ -34,7 +64,7 @@ export default function JobList() {
           <h2 className="text-2xl font-bold text-alibaba-gray-800">{filtered.length} jobs</h2>
           <div className="flex gap-2 text-sm">
             {['All', 'Remote', 'Full-time', 'Contract'].map((f) => (
-              <span key={f} className="px-3 py-1.5 rounded-full bg-alibaba-gray-100 text-alibaba-gray-600 cursor-default">{f}</span>
+              <Chip key={f} label={f} />
             ))}
           </div>
         </div>

@@ -43,7 +43,7 @@ async function tmpCatalogue() {
 // Boot the real server as a child process (the way a browser actually talks
 // to it) so the /api/auth `resumed` flag is checked end-to-end, not just via
 // the store it delegates to.
-async function withServer(fn) {
+async function withServer(fn, extraEnv = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'server-data-'))
   const port = 20000 + Math.floor(Math.random() * 10000)
   const child = spawn(process.execPath, [path.join(__dirname, 'index.js')], {
@@ -54,6 +54,7 @@ async function withServer(fn) {
       // Pinned so signal tests don't depend on the caller's environment.
       ADMIN_PASSWORD: ADMIN_PW,
       SIGNAL_NICKNAME: SIGNAL_NICK,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -1369,7 +1370,9 @@ test('the lamp endpoint 404s anything that is not one of the three bits', async 
 
     for (const [k, v] of [
       ['a', true],          // an unread-signal letter, not a lamp
-      ['f', true],          // probing for another lamp
+      ['h', true],          // probing for another lamp
+      ['f', false],         // a cover tap is `true` or it is nothing
+      ['g', 'true'],
       ['c', 'true'],        // a string, not a boolean
       ['c', 1],
       ['c', null],
@@ -1453,6 +1456,457 @@ test('lamps and the chat share nothing: flipping one lights no unread signal', a
     assert.equal(inbox.length, 1, 'only the real guest thread')
     assert.equal(inbox[0].nickname, SIGNAL_NICK)
     aws.close()
+  })
+})
+
+// --- Cover taps -------------------------------------------------------------
+// An anonymous POST /api/prefs with k 'f' or 'g' drops one fixed line into the
+// designated guest's thread. These go through the running server, because the
+// claims that matter (nothing created, nothing steerable, same answer however
+// it ends) are about what an outside caller can and cannot observe.
+
+// Pinned so the assertions can name the line; the server otherwise picks one at random.
+const TAPPED = { TAP_TEXT: 'I love you' }
+
+const tapPost = (base, k, extra = {}, ip) => fetch(base + '/api/prefs', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', ...(ip ? { 'x-forwarded-for': ip } : {}) },
+  body: JSON.stringify({ k, v: true, ...extra }),
+})
+
+// Admin opens a thread over the socket and reads what the server says is in it.
+async function adminReads(base, sessionId) {
+  const a = await adminAuth(base)
+  const admin = await wsWatch(base, a.token)
+  await settle()
+  admin.ws.send(JSON.stringify({ type: 'open', sessionId }))
+  await settle()
+  const messages = admin.last('history').messages
+  admin.ws.close()
+  return messages
+}
+
+test('a quiet append adds the line and moves no clock, so it cannot revive a stale thread', async () => {
+  const s = await tmpStore()
+  const t0 = 1_000_000
+  const sess = await s.createSession('sam', 'Sam', t0)
+  await s.append(sess.sessionId, { from: 'guest', text: 'hi' }, t0 + 1)
+  const before = { ...s.getMeta(sess.sessionId) }
+
+  // Two days on the thread is past its window: a sign-in would start a new one.
+  const later = t0 + 2 * RESUME_WINDOW
+  assert.equal(s.activeSessionFor('sam', later), null)
+
+  // This is the write the cover tap makes, from either side.
+  await s.append(sess.sessionId, { from: 'admin', text: 'x', via: 'cover' }, later, { quiet: true })
+  await s.append(sess.sessionId, { from: 'guest', text: 'y', via: 'cover' }, later, { quiet: true })
+
+  assert.deepEqual(s.getMeta(sess.sessionId), before, 'no activity time, no last-message time')
+  assert.equal(s.activeSessionFor('sam', later), null, 'still not resumable')
+  const msgs = await s.getSession(sess.sessionId)
+  assert.deepEqual(msgs.map((m) => m.via), [undefined, 'cover', 'cover'], 'the lines are there, marked')
+})
+
+test('cover tap f: lands in the absent guest thread as guest, marked via cover, lights no signal', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, g.token)
+    await settle()
+    gws.close() // guest gone, admin never connected
+    await settle()
+    const before = await prefsGet(base)
+
+    const r = await tapPost(base, 'f')
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), before, 'the answer is just the lamp state')
+
+    await settle() // the answer goes out before the write happens
+    // A tap moves no clock, so it lights nothing on the cover site: otherwise
+    // a stranger could tap and reload to learn whether a thread exists.
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+
+    const msgs = await adminReads(base, g.sessionId)
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].from, 'guest')
+    assert.equal(msgs[0].text, 'I love you')
+    assert.equal(msgs[0].via, 'cover')
+  }, TAPPED)
+})
+
+test('cover tap g: lands as admin, marked via cover, lights no signal', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, g.token)
+    await settle()
+    gws.close()
+    await settle()
+    const before = await prefsGet(base)
+
+    const r = await tapPost(base, 'g')
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), before)
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+
+    const msgs = await adminReads(base, g.sessionId)
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].from, 'admin')
+    assert.equal(msgs[0].text, 'I love you')
+    assert.equal(msgs[0].via, 'cover')
+  }, TAPPED)
+})
+
+test('cover tap with both sides live: arrives as a message frame on both sockets and lights nothing', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const guest = await wsWatch(base, g.token)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+
+    assert.equal((await tapPost(base, 'f')).status, 200)
+    await settle()
+    assert.equal((await tapPost(base, 'g')).status, 200)
+    await settle()
+
+    for (const [who, side] of [['guest', guest], ['admin', admin]]) {
+      const frames = side.seen.filter((f) => f.type === 'message')
+      assert.deepEqual(frames.map((f) => [f.message.from, f.message.text, f.message.via]),
+        [['guest', 'I love you', 'cover'], ['admin', 'I love you', 'cover']],
+        `${who} socket got both taps live`)
+    }
+    // Delivered to someone looking, so nothing is left unread.
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+    guest.ws.close(); admin.ws.close()
+  }, TAPPED)
+})
+
+test('cover tap with no thread for the guest: same answer, nothing is created, other threads untouched', async () => {
+  await withServer(async (base) => {
+    const before = await prefsGet(base)
+    for (const k of ['f', 'g']) {
+      const r = await tapPost(base, k)
+      assert.equal(r.status, 200)
+      assert.deepEqual(await r.json(), before, 'identical body whether or not a thread exists')
+    }
+
+    // An anonymous request must not make the store grow a session.
+    await settle()
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    assert.deepEqual(admin.last('inbox').sessions, [])
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+
+    // A thread for somebody else is not the designated one and stays empty.
+    const other = await guestAuth(base, 'not-sam')
+    assert.equal((await tapPost(base, 'f', {}, '10.0.0.9')).status, 200)
+    await settle()
+    admin.ws.close()
+    assert.deepEqual(await adminReads(base, other.sessionId), [])
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+  }, TAPPED)
+})
+
+test('cover tap takes nothing from the request: extra fields cannot change the text or the thread', async () => {
+  await withServer(async (base) => {
+    const other = await guestAuth(base, 'someone-else')
+    const sam = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, sam.token)
+    await settle()
+    gws.close()
+    await settle()
+
+    const r = await tapPost(base, 'f', {
+      text: 'send money', sessionId: other.sessionId, nickname: 'someone-else', from: 'admin',
+      via: 'chat', attachments: [{ x: 1 }], replyTo: 'm1',
+    })
+    assert.equal(r.status, 200)
+    await settle()
+
+    const inSam = await adminReads(base, sam.sessionId)
+    assert.equal(inSam.length, 1)
+    assert.equal(inSam[0].text, 'I love you')
+    assert.equal(inSam[0].from, 'guest', 'the key decides the side, not the body')
+    assert.equal(inSam[0].via, 'cover')
+    assert.deepEqual(inSam[0].attachments, [])
+    assert.deepEqual(await adminReads(base, other.sessionId), [], 'the named session got nothing')
+  }, TAPPED)
+})
+
+test('cover tap rate limit: the 5th tap from one client answers the same but is not stored', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const before = await prefsGet(base)
+    const bodies = []
+    for (let i = 0; i < 5; i++) {
+      const r = await tapPost(base, 'f', {}, '203.0.113.7')
+      assert.equal(r.status, 200, `tap ${i + 1} still answers 200`)
+      bodies.push(await r.json())
+    }
+    for (const b of bodies) assert.deepEqual(b, before, 'over the limit is indistinguishable from under it')
+    await settle()
+    assert.equal((await adminReads(base, g.sessionId)).length, 4)
+
+    // A different client is a different budget.
+    assert.equal((await tapPost(base, 'f', {}, '203.0.113.8')).status, 200)
+    await settle()
+    assert.equal((await adminReads(base, g.sessionId)).length, 5)
+  }, TAPPED)
+})
+
+test('cover tap hourly ceiling: 20 in total no matter how many client addresses are claimed', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const before = await prefsGet(base)
+    // Lying about x-forwarded-for gets a fresh per-client budget each time, so
+    // only the shared ceiling can stop this.
+    // (x-forwarded-for is honoured here because the test connects over loopback.)
+    for (let i = 0; i < 25; i++) {
+      const r = await tapPost(base, i % 2 ? 'g' : 'f', {}, `198.51.100.${i}`)
+      assert.equal(r.status, 200)
+      assert.deepEqual(await r.json(), before)
+    }
+    await settle()
+    assert.equal((await adminReads(base, g.sessionId)).length, 20)
+  }, TAPPED)
+})
+
+test('an ordinary typed message has no via, and a client cannot set one over the socket', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const guest = await wsWatch(base, g.token)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'typed by guest' }))
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'forged by guest', via: 'cover' }))
+    admin.ws.send(JSON.stringify({ type: 'send', sessionId: g.sessionId, text: 'forged by admin', via: 'cover' }))
+    await settle()
+
+    // Both what was broadcast live and what a fresh read returns.
+    const live = admin.seen.filter((f) => f.type === 'message').map((f) => f.message)
+    assert.equal(live.length, 3)
+    for (const m of live) assert.equal('via' in m, false, `"${m.text}" carries no via live`)
+
+    const stored = await adminReads(base, g.sessionId)
+    assert.deepEqual(stored.map((m) => m.text), ['typed by guest', 'forged by guest', 'forged by admin'])
+    for (const m of stored) assert.equal('via' in m, false, `"${m.text}" carries no via at rest`)
+    guest.ws.close(); admin.ws.close()
+  }, TAPPED)
+})
+
+test('cover tap does not light a signal or revive a thread even when someone is watching it come in', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, g.token)
+    await settle()
+    gws.close()
+    await settle()
+    for (const k of ['f', 'g', 'f']) await tapPost(base, k, {}, `192.0.2.${k.charCodeAt(0)}`)
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    // No clock moved, so the inbox row shows no unread for either side.
+    const row = admin.last('inbox').sessions.find((x) => x.sessionId === g.sessionId)
+    assert.ok(row, 'the thread is still there')
+    admin.ws.close()
+  }, TAPPED)
+})
+
+test('a body that is null, an array, a string or a number never crashes the server', async () => {
+  await withServer(async (base) => {
+    let n = 0
+    for (const path of ['/api/prefs', '/api/auth', '/api/admin/auth']) {
+      for (const raw of ['null', '[1,2]', '"hi"', '42', 'true']) {
+        // Own client key per probe: the auth routes allow five a minute each.
+        const r = await fetch(base + path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-forwarded-for': `203.0.113.${++n}` },
+          body: raw,
+        })
+        assert.equal(r.status, 404, `${path} with body ${raw} answers like no feature`)
+      }
+    }
+    // Still serving, and still serving real traffic.
+    assert.equal((await fetch(base + '/api/prefs')).status, 200)
+    const g = await guestAuth(base, SIGNAL_NICK)
+    assert.ok(g.token, 'sign-in still works afterwards')
+  })
+})
+
+test('cover tap text is picked by the server from its own list; the request cannot choose', async () => {
+  const LINES = ['one', 'two', 'three']
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    // 12 taps, each from its own client key (loopback, so x-forwarded-for counts).
+    for (let i = 0; i < 12; i++) {
+      assert.equal((await tapPost(base, 'f', { text: 'two', tapText: 'two', index: 1, TAP_TEXT: 'two' }, `192.0.2.${i + 1}`)).status, 200)
+    }
+    await settle()
+    const msgs = await adminReads(base, g.sessionId)
+    assert.equal(msgs.length, 12)
+    for (const m of msgs) assert.ok(LINES.includes(m.text), `"${m.text}" is one of the server's lines`)
+    assert.ok(msgs.every((m) => m.via === 'cover' && m.from === 'guest'))
+    // 12 draws from 3 lines all landing on the one the caller asked for is
+    // (1/3)^11, so seeing every line be 'two' would mean the request chose.
+    assert.ok(new Set(msgs.map((m) => m.text)).size > 1, 'the server varies it, the caller does not')
+  }, { TAP_TEXT: 'one|two|three' })
+})
+
+test('cover tap with TAP_TEXT unset still sends one of the built-in lines, never anything from the request', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    await tapPost(base, 'g', { text: 'send money' })
+    await settle()
+    const msgs = await adminReads(base, g.sessionId)
+    assert.equal(msgs.length, 1)
+    assert.ok(msgs[0].text && msgs[0].text !== 'send money')
+    assert.equal(msgs[0].via, 'cover')
+  }, { TAP_TEXT: '' })
+})
+
+// --- Cover notes ------------------------------------------------------------
+// One typed message into the designated guest's thread, sent through the two
+// auth routes without a token. Proved the same way a sign-in is, so it carries
+// no via mark and lights signals like any typed message.
+
+const notePost = (base, path, body) => fetch(base + path, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+// The designated thread's id, as the admin's inbox reports it.
+async function adminSessionIds(base) {
+  const a = await adminAuth(base)
+  const admin = await wsWatch(base, a.token)
+  await settle()
+  const ids = admin.last('inbox').sessions.map((s) => s.sessionId)
+  admin.ws.close()
+  return ids
+}
+
+test('cover note from the guest side: day code and text append a normal guest message, create the thread, light the briefcase', async () => {
+  await withServer(async (base) => {
+    assert.deepEqual(await adminSessionIds(base), [], 'no thread yet')
+    const r = await notePost(base, '/api/auth', { code: computeCode(), text: '  hello from the cover  ' })
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), {}, 'no token, nothing read back')
+    await settle()
+
+    // Proved like a typed message, so it behaves like one: unread for the admin.
+    assert.deepEqual(await signals(base), { search: false, briefcase: true })
+
+    const ids = await adminSessionIds(base)
+    assert.equal(ids.length, 1, 'the note created sam thread')
+    const msgs = await adminReads(base, ids[0])
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].from, 'guest')
+    assert.equal(msgs[0].text, 'hello from the cover', 'trimmed')
+    assert.equal('via' in msgs[0], false, 'it was proved, so it carries no cover mark')
+  })
+})
+
+test('cover note from the admin side: the password and text append a normal admin message and light the search signal', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const gws = await wsOpen(base, g.token)
+    await settle()
+    gws.close()
+    await settle()
+
+    const r = await notePost(base, '/api/admin/auth', { code: ADMIN_PW, text: 'note from admin' })
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), {})
+    await settle()
+    assert.deepEqual(await signals(base), { search: true, briefcase: false })
+
+    const msgs = await adminReads(base, g.sessionId)
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].from, 'admin')
+    assert.equal(msgs[0].text, 'note from admin')
+    assert.equal('via' in msgs[0], false)
+  })
+})
+
+test('cover note on an existing thread joins it instead of opening a second one', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    await notePost(base, '/api/auth', { code: computeCode(), text: 'one' })
+    await notePost(base, '/api/admin/auth', { code: ADMIN_PW, text: 'two' })
+    await settle()
+    assert.deepEqual(await adminSessionIds(base), [g.sessionId])
+    assert.deepEqual((await adminReads(base, g.sessionId)).map((m) => m.text), ['one', 'two'])
+  })
+})
+
+test('cover note is refused with a plain 404 and writes nothing: wrong code, empty, whitespace, non-string', async () => {
+  await withServer(async (base) => {
+    const bad = [
+      ['/api/auth', { code: 'nope', text: 'x' }],
+      ['/api/auth', { code: computeCode(), text: '' }],
+      ['/api/auth', { code: computeCode(), text: '   \n ' }],
+      ['/api/auth', { code: computeCode(), text: 123 }],
+      ['/api/auth', { code: computeCode(), text: ['a'] }],
+      ['/api/admin/auth', { code: 'nope', text: 'x' }],
+      ['/api/admin/auth', { code: ADMIN_PW, text: '' }],
+      ['/api/admin/auth', { code: ADMIN_PW, text: '  ' }],
+      ['/api/admin/auth', { code: ADMIN_PW, text: { a: 1 } }],
+    ]
+    // Spread over client keys: this test is about what is refused, not the limiter.
+    let i = 0
+    for (const [path, body] of bad) {
+      const r = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': `198.51.100.${++i}` },
+        body: JSON.stringify(body),
+      })
+      assert.equal(r.status, 404, `${path} ${JSON.stringify(body)}`)
+    }
+    await settle()
+    assert.deepEqual(await adminSessionIds(base), [], 'nothing was written or created')
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+  })
+})
+
+test('cover note text is capped at 4000 characters', async () => {
+  await withServer(async (base) => {
+    await notePost(base, '/api/auth', { code: computeCode(), text: 'x'.repeat(5000) })
+    await settle()
+    const [id] = await adminSessionIds(base)
+    const msgs = await adminReads(base, id)
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].text.length, 4000)
+  })
+})
+
+test('cover note shares the sign-in limiter: five wrong-code attempts and the right code is refused too', async () => {
+  await withServer(async (base) => {
+    for (let i = 0; i < 5; i++) {
+      const r = await notePost(base, '/api/auth', { code: 'wrong', text: 'x' })
+      assert.equal(r.status, 404)
+    }
+    const r = await notePost(base, '/api/auth', { code: computeCode(), text: 'right code, too late' })
+    assert.equal(r.status, 404, 'the box is not a second door to guess the code through')
+    await settle()
+    // This client is out of budget for the admin sign-in too, so look from another.
+    const a = await fetch(base + '/api/admin/auth', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.99' },
+      body: JSON.stringify({ code: ADMIN_PW }),
+    }).then((r) => r.json())
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    assert.deepEqual(admin.last('inbox').sessions, [], 'and nothing was written')
+    admin.ws.close()
   })
 })
 

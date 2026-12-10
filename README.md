@@ -612,6 +612,14 @@ Once HTTPS works, remove any router forward to the app's own port: while it is
 open, the cleartext site is still reachable from outside, and a direct caller
 can fake the `X-Forwarded-For` header the passcode rate limit keys on.
 
+Two hardening changes sit behind that. `X-Forwarded-For` is now believed only
+when the connection itself comes from loopback (a reverse proxy or tunnel on the
+same machine, as above); from anywhere else the socket address is the rate-limit
+key, so a direct caller cannot pick a new key per request. And a JSON body that
+is not an object (`null`, an array, a bare string) is read as an empty one, where
+`null` used to throw and crash the process. Bodies over 64 KB are read as empty
+too.
+
 **Cloudflare Tunnel** - hides your home IP and needs no port-forwarding:
 
 ```bash
@@ -711,9 +719,12 @@ npm run lamps log 200   # more of them
 The endpoint behind the lamps (`/api/prefs`) is the **one unauthenticated route
 in the service**, and it is made uninteresting rather than hidden: it carries three
 booleans that are already in the markup of any page you loaded, names no lamp or
-colour or person, 404s any key that isn't one of the three, and is rate limited to
-30 writes a minute. There is no path from it to a thread, a transcript, a token,
-or a nickname - `lamps.js` shares no state with the chat at all.
+colour or person, 404s any key it doesn't know, and is rate limited to 30 writes
+a minute. The lamps themselves have no path to a thread, a transcript, a token,
+or a nickname - `lamps.js` shares no state with the chat at all. The one thing
+on this endpoint that does reach a thread is the cover tap, below. Even that
+lights no icon: a tap moves no clock, so it is only seen when the chat is next
+opened.
 
 ## Red header
 
@@ -727,6 +738,109 @@ passcode, no ownership, injected into the page as `x-e`, written with `POST
 /api/prefs {"k":"e","v":true|false}`, and logged in `lamps.jsonl` as
 `{ lamp: "red", on, ts }`. `npm run lamps` shows it on its own line.
 
+## Cover taps
+
+Two of the filter chips on the job board answer a **double tap** (two taps
+inside 400ms). Double tap **All** and a short line of love appears in her
+thread, from her side. Double tap **Remote** and one appears from the admin's
+side. A single tap does nothing, same as every other chip. The chip darkens for
+a moment so you know the tap registered; it does not tell you what came of it.
+
+Like the lamps, it needs **no passcode** - it is for the moment before you
+would bother signing in - and it rides the same endpoint: `POST /api/prefs` with
+key `f` (All, speaks for her) or `g` (Remote, speaks for the admin) and `true`.
+The server answers with the lamp state **before it attempts the write**, so the
+response is identical in content and in timing whether the line was written,
+dropped for want of a thread, or refused by a limiter. From outside it cannot be
+told apart from a lamp flip.
+
+"Her" is the nickname in `SIGNAL_NICKNAME`, the same one the unread signals
+watch. The line is not fixed: the server picks one at random per tap from a
+short built-in list (`I love you`, `Love you`, `Miss you. Love you`, and a few
+more). `TAP_TEXT` replaces the list, with variants separated by `|`; each is
+trimmed and cut to 500 characters:
+
+```bash
+SIGNAL_NICKNAME=her TAP_TEXT="I love you|Love you|Thinking of you" npm start
+```
+
+What the other person sees: an ordinary bubble, in the usual place, with a small
+italic **from the front page** under it in both chats. That label is deliberate.
+Every other message here is from someone who signed in; this one is from whoever
+tapped a chip, and the transcript says so rather than letting it pass as
+signed-in.
+
+What it deliberately cannot do:
+
+- **Choose words.** The request carries a key and `true`, nothing else. The
+  text, and the pick between variants, are the server's.
+- **Pick a thread.** No session id or nickname is accepted from the request, and
+  none is sent back. It goes to her thread and nowhere else.
+- **Create a thread, or reach an old one.** It only lands in a thread she could
+  resume right now. With none, the tap is dropped; there is no fallback to an
+  older thread in the inbox. An anonymous request cannot make the store grow a
+  session.
+- **Move a clock.** The line is appended and nothing else changes: not the
+  thread's activity time, not the last-message times, not a seen marker. So a
+  tap cannot keep a thread resumable past its window, cannot bring a quiet one
+  back, and lights **no unread icon** on the cover site.
+- **Read anything.** The answer is the lamp state and nothing more.
+- **Pass as a signed-in message.** The record is stamped `via: 'cover'` and the
+  label above is printed for it.
+
+The icon is left dark on purpose. If a tap lit one, any stranger could tap,
+reload, and learn that the designated guest has a thread and whether someone is
+sitting in it.
+
+It is limited to **4 taps per client per minute** and **20 per hour overall**.
+The per-client key is an IP (see the deploy section for when the proxy header is
+believed); the hourly ceiling is what no amount of lying gets around. Over a
+limit the tap is dropped without a word, not 404ed, because a 404 would be the
+one answer that says "you have done this too often".
+
+What it gives up: it is the only path from an anonymous request to a transcript.
+Anyone who finds the gesture can add that one marked line, a few times an hour
+(20 at most). They cannot write anything else, read anything, or learn anything
+from the response. The cost of the missing icon falls on the two of you: **a tap
+is only seen the next time the chat is opened, or at once if it is already
+open.** Nothing on the cover site tells her it happened. A double tap is also an
+easier accident than the triple tap used for the red header and the passcode, so
+a stray pair of taps on a chip can send one, and there is no undo from the page.
+
+## Cover notes
+
+Three taps on the **Rolefinder** name in the footer open a small box: a text
+area, a code field, a **Send** button and an unlabelled dot under them. It sends
+one typed message into the designated guest's thread without opening the chat,
+and shows nothing back. It only opens from the bare cover site, never over the
+passcode or an open chat.
+
+The dot is the same switch as on the passcode card. **Off**, the note goes from
+her to the admin and needs today's guest code. **On**, it goes from the admin to
+her and needs the admin password.
+
+Unlike a tap, it is **not anonymous**, and it grants nothing a sign-in would
+not. It posts to the same two routes sign-in uses (`/api/auth` and
+`/api/admin/auth`, with `text` in the body), under the same **5-per-minute**
+limiter, and a wrong code or an empty message is the same 404. A wrong code
+here spends the same budget, so the box is not a second door to guess the code
+through. No token is issued and nothing is read; the answer is an empty object.
+
+The message is an ordinary one: no `via` mark, no "from the front page" label,
+because it was proved the same way every other message was. It lights the unread
+icons like any typed message, and it may create her thread if she has none (it
+uses her resumable thread, else her newest one in the inbox, else a new one).
+Text only, trimmed, capped at 4000 characters; no attachments, quote or gif. The
+admin's note also counts as an admin login for the last-seen timestamp.
+
+The box is a view like the chat, so the same two clocks apply: two minutes idle,
+two minutes away, and it closes back onto the cover site, as it does after a
+successful send. A failed send keeps the typed words in the box.
+
+What it gives up: a message box now exists on the cover site for anyone who
+triple-taps the footer name, which is one more thing a curious visitor can
+stumble on. It tells them nothing and does nothing without a code.
+
 ## Secrecy model - be clear-eyed
 
 Everything except the tunnel is **deniability, not security**: 3-click trigger,
@@ -737,10 +851,14 @@ passcode is a swappable `computeCode(date)` - upgrade to HMAC-with-shared-secret
 in `auth.js` when you want real resistance, no other changes needed.
 
 The **one exception to "everything 404s without a token"** is `/api/prefs`, the
-footer lamps. It answers anonymous requests on purpose. What it can tell a
-stranger is the same two booleans already sitting in the markup of the page they
-just loaded, and what it lets them do is turn a dot on. Everything else still
-404s.
+footer lamps and the cover taps. It answers anonymous requests on purpose. What
+it can tell a stranger is the same booleans already sitting in the markup of the
+page they just loaded, and what it lets them do is turn a dot on - or, through
+a cover tap, add one marked line from a short server-side list to her thread
+(see "Cover taps"). A tap raises no unread icon, so it cannot be used to probe
+for her thread. It cannot read a thread or write anything else. Everything else
+still 404s. The cover notes box is not an exception: it goes through the two
+auth routes and 404s without the right code (see "Cover notes").
 
 ## Not yet (by design)
 
