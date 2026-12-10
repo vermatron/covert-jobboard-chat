@@ -43,7 +43,7 @@ async function tmpCatalogue() {
 // Boot the real server as a child process (the way a browser actually talks
 // to it) so the /api/auth `resumed` flag is checked end-to-end, not just via
 // the store it delegates to.
-async function withServer(fn) {
+async function withServer(fn, env = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'server-data-'))
   const port = 20000 + Math.floor(Math.random() * 10000)
   const child = spawn(process.execPath, [path.join(__dirname, 'index.js')], {
@@ -54,6 +54,8 @@ async function withServer(fn) {
       // Pinned so signal tests don't depend on the caller's environment.
       ADMIN_PASSWORD: ADMIN_PW,
       SIGNAL_NICKNAME: SIGNAL_NICK,
+      // Per-test extras (the call tests pin ICE_SERVERS). Last, so they win.
+      ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -1195,6 +1197,372 @@ test('a guest cannot quote another thread, and a reply can still carry an attach
     assert.equal(gifReply.attachments[0].blobId, gif.blobId)
     kimWs.ws.close(); leeWs.ws.close()
   })
+})
+
+// --- video call signalling ---------------------------------------------------
+// The server's part in a call is a relay and nothing else, so these are about
+// what crosses it and, more to the point, what does not: no frame to anyone
+// outside the thread, no record, no clock, no signal. Real sockets throughout -
+// "who is in the thread" is a fact about open connections.
+const DEFAULT_ICE = [{ urls: 'stun:stun.l.google.com:19302' }]
+const calls = (w) => w.seen.filter((f) => f.type === 'call')
+const say = (w, obj) => w.ws.send(JSON.stringify({ type: 'call', ...obj }))
+
+// A guest and an admin who has that guest's thread open.
+async function callPair(base, nickname = 'kim') {
+  const g = await guestAuth(base, nickname)
+  const a = await adminAuth(base)
+  const guest = await wsWatch(base, g.token)
+  const admin = await wsWatch(base, a.token)
+  await settle()
+  admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+  await settle()
+  return { g, a, guest, admin }
+}
+
+test('call: the handshake crosses both ways, carrying only what a handshake needs', async () => {
+  await withServer(async (base) => {
+    const { g, guest, admin } = await callPair(base)
+
+    say(guest, { kind: 'invite', callId: 'c1', nickname: 'spoofed', text: 'not a message', iceServers: [{ urls: 'stun:evil' }] })
+    await settle()
+    assert.deepEqual(calls(admin), [
+      { type: 'call', sessionId: g.sessionId, kind: 'invite', callId: 'c1', iceServers: DEFAULT_ICE },
+    ], 'exactly the rebuilt frame: extra fields gone, the ICE list the server\'s own')
+
+    say(admin, { sessionId: g.sessionId, kind: 'accept', callId: 'c1' })
+    await settle()
+    assert.deepEqual(calls(guest), [
+      { type: 'call', sessionId: g.sessionId, kind: 'accept', callId: 'c1', iceServers: DEFAULT_ICE },
+    ])
+
+    say(guest, { kind: 'offer', callId: 'c1', sdp: 'v=0 offer', candidate: { nope: 1 } })
+    await settle()
+    assert.deepEqual(calls(admin).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'offer', callId: 'c1', sdp: 'v=0 offer' })
+
+    say(admin, { sessionId: g.sessionId, kind: 'answer', callId: 'c1', sdp: 'v=0 answer' })
+    await settle()
+    assert.deepEqual(calls(guest).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'answer', callId: 'c1', sdp: 'v=0 answer' })
+
+    const cand = { candidate: 'candidate:1 1 udp 1 10.0.0.2 5000 typ host', sdpMid: '0', sdpMLineIndex: 0 }
+    say(guest, { kind: 'ice', callId: 'c1', candidate: cand, sdp: 'nope' })
+    say(admin, { sessionId: g.sessionId, kind: 'ice', callId: 'c1', candidate: cand })
+    await settle()
+    const ice = { type: 'call', sessionId: g.sessionId, kind: 'ice', callId: 'c1', candidate: cand }
+    assert.deepEqual(calls(admin).at(-1), ice)
+    assert.deepEqual(calls(guest).at(-1), ice)
+
+    // A candidate that is not an object is nulled, not passed along as-is.
+    say(guest, { kind: 'ice', callId: 'c1', candidate: 'a string' })
+    await settle()
+    assert.equal(calls(admin).at(-1).candidate, null)
+
+    say(guest, { kind: 'end', callId: 'c1' })
+    await settle()
+    assert.deepEqual(calls(admin).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'end', callId: 'c1' })
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('call: an admin who is not in the thread is not rung, and the caller is told nothing', async () => {
+  await withServer(async (base) => {
+    const kim = await guestAuth(base, 'kim')
+    const lee = await guestAuth(base, 'lee')
+    const a = await adminAuth(base)
+    const guest = await wsWatch(base, kim.token)
+    const elsewhere = await wsWatch(base, a.token) // has lee's thread open
+    const nowhere = await wsWatch(base, a.token)   // connected, no thread open
+    await settle()
+    elsewhere.ws.send(JSON.stringify({ type: 'open', sessionId: lee.sessionId }))
+    await settle()
+    const before = guest.seen.length
+
+    say(guest, { kind: 'invite', callId: 'c1' })
+    await settle()
+    assert.deepEqual(calls(elsewhere), [])
+    assert.deepEqual(calls(nowhere), [])
+    // Not just "no call frame": no frame of any kind. An "unavailable" reply
+    // would turn the call button into a way to ask whether the admin is there.
+    assert.equal(guest.seen.length, before, 'the caller hears nothing back at all')
+
+    // And with nobody on the admin side whatsoever, the same silence.
+    elsewhere.ws.close(); nowhere.ws.close()
+    await settle()
+    say(guest, { kind: 'invite', callId: 'c2' })
+    await settle()
+    assert.equal(guest.seen.length, before)
+    guest.ws.close()
+  })
+})
+
+test('call: a guest cannot ring another guest\'s thread by naming it', async () => {
+  await withServer(async (base) => {
+    const kim = await guestAuth(base, 'kim')
+    const lee = await guestAuth(base, 'lee')
+    const a = await adminAuth(base)
+    const kimWs = await wsWatch(base, kim.token)
+    const leeWs = await wsWatch(base, lee.token)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: lee.sessionId })) // watching LEE
+    await settle()
+
+    // Kim names lee's thread. The relay goes by the session bound to her token,
+    // which the admin does not have open - so nobody hears it: not the admin as
+    // "lee calling", and not lee as a call from the other side.
+    say(kimWs, { sessionId: lee.sessionId, kind: 'invite', callId: 'c1' })
+    say(kimWs, { sessionId: lee.sessionId, kind: 'accept', callId: 'c1' })
+    await settle()
+    assert.deepEqual(calls(admin), [])
+    assert.deepEqual(calls(leeWs), [])
+
+    // With kim's own thread open the same frame arrives, labelled as kim's.
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: kim.sessionId }))
+    await settle()
+    say(kimWs, { sessionId: lee.sessionId, kind: 'invite', callId: 'c2' })
+    await settle()
+    assert.equal(calls(admin).length, 1)
+    assert.equal(calls(admin)[0].sessionId, kim.sessionId)
+    assert.deepEqual(calls(leeWs), [])
+    kimWs.ws.close(); leeWs.ws.close(); admin.ws.close()
+  })
+})
+
+test('call: nothing is recorded, no clock moves and no signal lights', async () => {
+  await withServer(async (base) => {
+    // The signal nickname, so a call that counted as activity would show up on
+    // the cover site.
+    const { g, guest, admin } = await callPair(base, SIGNAL_NICK)
+    guest.ws.send(JSON.stringify({ type: 'send', text: 'the only message' }))
+    await settle()
+
+    const snapshot = async () => {
+      admin.ws.send(JSON.stringify({ type: 'inbox' }))
+      admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+      await settle()
+      // adminSeenAt is left out: the 'open' this snapshot itself sends is what
+      // moves it, so it says nothing about the call.
+      const { adminSeenAt, ...row } = admin.last('inbox').sessions.find((x) => x.sessionId === g.sessionId)
+      return { row, messages: admin.last('history').messages, signals: await signals(base) }
+    }
+    const before = await snapshot()
+    assert.equal(before.messages.length, 1)
+    assert.deepEqual(before.signals, { search: false, briefcase: false })
+
+    // A whole call, both directions.
+    say(guest, { kind: 'invite', callId: 'c1' })
+    say(admin, { sessionId: g.sessionId, kind: 'accept', callId: 'c1' })
+    say(guest, { kind: 'offer', callId: 'c1', sdp: 'v=0' })
+    say(admin, { sessionId: g.sessionId, kind: 'answer', callId: 'c1', sdp: 'v=0' })
+    say(admin, { sessionId: g.sessionId, kind: 'end', callId: 'c1' })
+    // And one the admin starts and the guest declines.
+    say(admin, { sessionId: g.sessionId, kind: 'invite', callId: 'c2' })
+    say(guest, { kind: 'decline', callId: 'c2' })
+    await settle()
+    assert.deepEqual(await snapshot(), before, 'same messages, same inbox row (lastActivityAt and her seen marker included), same signals')
+
+    // Ringing someone who is not there is the case most likely to light
+    // something: a message sent now WOULD. The admin leaves; the guest rings.
+    admin.ws.close()
+    await settle()
+    say(guest, { kind: 'invite', callId: 'c3' })
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false }, 'an unanswered call to an absent admin is not unread mail')
+
+    // The other way round: the guest is gone, the admin rings her thread.
+    guest.ws.close()
+    const a2 = await adminAuth(base)
+    const admin2 = await wsWatch(base, a2.token)
+    await settle()
+    admin2.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    say(admin2, { sessionId: g.sessionId, kind: 'invite', callId: 'c4' })
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false }, 'nor is an unanswered call to an absent guest')
+    assert.equal(admin2.last('history').messages.length, 1)
+    admin2.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    assert.deepEqual(admin2.last('history').messages, before.messages)
+    admin2.ws.close()
+  })
+})
+
+test('call: a socket that closes mid-call hangs up for its owner; one that was not in a call says nothing', async () => {
+  await withServer(async (base) => {
+    const { g, a, guest, admin } = await callPair(base)
+
+    // The caller's side dies while it is ringing.
+    say(guest, { kind: 'invite', callId: 'c1' })
+    await settle()
+    guest.ws.close()
+    await settle()
+    assert.deepEqual(calls(admin).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'end', callId: 'c1' })
+
+    // The side that ACCEPTED dies: the caller is told too.
+    const guest2 = await wsWatch(base, g.token)
+    await settle()
+    say(guest2, { kind: 'invite', callId: 'c2' })
+    await settle()
+    say(admin, { sessionId: g.sessionId, kind: 'accept', callId: 'c2' })
+    await settle()
+    admin.ws.close()
+    await settle()
+    assert.deepEqual(calls(guest2).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'end', callId: 'c2' })
+
+    // A call that was ended properly leaves nothing to hang up on close...
+    const admin2 = await wsWatch(base, a.token)
+    await settle()
+    admin2.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    say(guest2, { kind: 'end', callId: 'c2' })
+    await settle()
+    const adminCalls = calls(admin2).length
+    guest2.ws.close()
+    await settle()
+    assert.equal(calls(admin2).length, adminCalls, 'ended first, so the close adds no second "end"')
+
+    // ...and neither does a socket that never called anyone, or one that only
+    // declined.
+    const guest3 = await wsWatch(base, g.token)
+    await settle()
+    say(admin2, { sessionId: g.sessionId, kind: 'invite', callId: 'c3' })
+    await settle()
+    say(guest3, { kind: 'decline', callId: 'c3' })
+    await settle()
+    const n = calls(admin2).length
+    guest3.ws.close()
+    await settle()
+    assert.equal(calls(admin2).length, n)
+    const guest4 = await wsWatch(base, g.token)
+    await settle()
+    const quiet = calls(guest4).length
+    // The admin still holds c3 as "its" call (it invited, nobody accepted), so
+    // its close does reach the guest - as an end for a call she already
+    // declined, which her client ignores by callId.
+    admin2.ws.close()
+    await settle()
+    assert.deepEqual(calls(guest4).slice(quiet), [{ type: 'call', sessionId: g.sessionId, kind: 'end', callId: 'c3' }])
+    guest4.ws.close()
+  })
+})
+
+test('call: answering in one tab is echoed to the same person\'s other tab, marked mine, and not back to the sender', async () => {
+  await withServer(async (base) => {
+    const { g, a, guest, admin } = await callPair(base)
+    const guestTab2 = await wsWatch(base, g.token)
+    const adminTab2 = await wsWatch(base, a.token)
+    await settle()
+    adminTab2.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+
+    say(admin, { sessionId: g.sessionId, kind: 'invite', callId: 'c1' })
+    await settle()
+    assert.equal(calls(guest).length, 1, 'both of her tabs ring')
+    assert.equal(calls(guestTab2).length, 1)
+    assert.deepEqual(calls(adminTab2), [], 'an invite is not echoed to the caller\'s other tab')
+
+    say(guest, { kind: 'accept', callId: 'c1' })
+    await settle()
+    assert.equal(calls(guest).length, 1, 'nothing comes back to the tab that answered')
+    assert.deepEqual(calls(guestTab2).at(-1),
+      { type: 'call', sessionId: g.sessionId, kind: 'accept', callId: 'c1', iceServers: DEFAULT_ICE, mine: true })
+    // The other side gets the plain frame, in every tab that has the thread open.
+    for (const w of [admin, adminTab2]) {
+      assert.deepEqual(calls(w).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'accept', callId: 'c1', iceServers: DEFAULT_ICE })
+    }
+
+    // Decline, from the admin side this time.
+    say(guest, { kind: 'invite', callId: 'c2' })
+    await settle()
+    const mine = calls(admin).length
+    say(admin, { sessionId: g.sessionId, kind: 'decline', callId: 'c2' })
+    await settle()
+    assert.equal(calls(admin).length, mine)
+    assert.deepEqual(calls(adminTab2).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'decline', callId: 'c2', mine: true })
+    assert.deepEqual(calls(guest).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'decline', callId: 'c2' })
+    assert.deepEqual(calls(guestTab2).at(-1), { type: 'call', sessionId: g.sessionId, kind: 'decline', callId: 'c2' })
+
+    // Only accept and decline are echoed. An offer is not.
+    const tab2 = calls(guestTab2).length
+    say(guest, { kind: 'offer', callId: 'c2', sdp: 'v=0' })
+    await settle()
+    assert.equal(calls(guestTab2).length, tab2)
+    for (const w of [guest, guestTab2, admin, adminTab2]) w.ws.close()
+  })
+})
+
+test('call: malformed and oversize frames are dropped, and so is a call into an archived thread', async () => {
+  await withServer(async (base) => {
+    const { g, a, guest, admin } = await callPair(base)
+
+    say(guest, { kind: 'ring', callId: 'c1' })                       // not a kind
+    say(guest, { callId: 'c1' })                                     // no kind
+    say(guest, { kind: 'invite' })                                   // no callId
+    say(guest, { kind: 'invite', callId: '' })
+    say(guest, { kind: 'invite', callId: 42 })                       // not a string
+    say(guest, { kind: 'invite', callId: 'x'.repeat(65) })           // too long to be an id
+    say(guest, { kind: 'offer', callId: 'c1', sdp: 'x'.repeat(70 * 1024) }) // not an SDP
+    say(admin, { sessionId: g.sessionId, kind: 'ring', callId: 'c1' })
+    say(admin, { sessionId: 'no-such-thread', kind: 'invite', callId: 'c1' })
+    say(admin, { kind: 'invite', callId: 'c1' })                     // admin names no thread
+    await settle()
+    assert.deepEqual(calls(admin), [])
+    assert.deepEqual(calls(guest), [])
+
+    // The sockets survived all of that, and a well-formed frame still crosses.
+    say(guest, { kind: 'invite', callId: 'x'.repeat(64) })
+    await settle()
+    assert.equal(calls(admin).length, 1)
+    say(guest, { kind: 'end', callId: 'x'.repeat(64) })
+    await settle()
+
+    // Archive kicks the guest's sockets. If her token still opens a socket, it
+    // must not be rung through the archived thread - and either way the admin
+    // reading that thread from the history panel must be able to send nothing.
+    admin.ws.send(JSON.stringify({ type: 'archive', sessionId: g.sessionId }))
+    await settle()
+    let late = null
+    try { late = await wsWatch(base, g.token) } catch { /* refused outright: nothing left to ring */ }
+    await settle()
+    admin.ws.send(JSON.stringify({ type: 'open', sessionId: g.sessionId })) // reading the archive
+    await settle()
+    say(admin, { sessionId: g.sessionId, kind: 'invite', callId: 'c9' })
+    await settle()
+    if (late) assert.deepEqual(calls(late), [], 'no call into an archived thread')
+    // The other direction. Her token outlives the archive, so a page she still
+    // has open could otherwise ring the admin through a thread that is closed.
+    const before = calls(admin).length
+    if (late) say(late, { kind: 'invite', callId: 'c10' })
+    await settle()
+    assert.equal(calls(admin).length, before, 'no call out of an archived thread either')
+    late?.ws.close(); admin.ws.close()
+  })
+})
+
+test('call: ICE_SERVERS replaces the default list, and a malformed value falls back to it', async () => {
+  const own = [{ urls: ['stun:pi.example:3478', 'turn:pi.example:3478'], username: 'u', credential: 'p' }]
+  const iceSeenBy = async (base) => {
+    const { g, guest, admin } = await callPair(base)
+    say(guest, { kind: 'invite', callId: 'c1' })
+    say(admin, { sessionId: g.sessionId, kind: 'accept', callId: 'c1' })
+    await settle()
+    const got = [calls(admin)[0].iceServers, calls(guest)[0].iceServers]
+    guest.ws.close(); admin.ws.close()
+    return got
+  }
+  await withServer(async (base) => {
+    assert.deepEqual(await iceSeenBy(base), [own, own], 'both sides are handed the configured list')
+  }, { ICE_SERVERS: JSON.stringify(own) })
+  await withServer(async (base) => {
+    assert.deepEqual(await iceSeenBy(base), [DEFAULT_ICE, DEFAULT_ICE])
+  }, { ICE_SERVERS: '{not json' })
+  // Valid JSON that is not a list is no more usable than garbage.
+  await withServer(async (base) => {
+    assert.deepEqual(await iceSeenBy(base), [DEFAULT_ICE, DEFAULT_ICE])
+  }, { ICE_SERVERS: '{"urls":"stun:pi.example:3478"}' })
+  await withServer(async (base) => {
+    assert.deepEqual(await iceSeenBy(base), [DEFAULT_ICE, DEFAULT_ICE])
+  }, { ICE_SERVERS: '' })
 })
 
 // The full-screen viewer is browser-only: no server surface, no store record,

@@ -7,6 +7,7 @@ import { MessageBubble } from './MessageBubble.jsx'
 import { Composer } from './Composer.jsx'
 import { useChatViewport } from './viewport.js'
 import { useThread, LoadEarlier } from './thread.jsx'
+import { useCall, CallButton, CallLayer } from './call.jsx'
 import { fmt, roundToQuarterHour, dayLabel, span } from './time.js'
 
 // Separates one conversation from the next in the guest's scroll. Muted, not
@@ -23,7 +24,7 @@ function DayDivider({ label }) {
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
 // server session (previous ones are not loaded, per the 1-day rule).
-export default function GuestChat({ session, setSession, onLock }) {
+export default function GuestChat({ session, setSession, onLock, keepAlive }) {
   // Older conversations the admin has handed back, oldest first. Each arrives
   // as a header (day, span, count) with no messages; she pages one in when she
   // asks. Empty is the normal case: this side forgets by default.
@@ -50,6 +51,9 @@ export default function GuestChat({ session, setSession, onLock }) {
   const inputRef = useRef(null)
   // Pins the overlay to the part of the screen the keyboard is not covering.
   const { style: viewportStyle } = useChatViewport()
+  // The call needs `send`, which does not exist until the socket below does,
+  // and the socket needs this handler first. The ref closes the loop.
+  const callSignal = useRef(null)
 
   const onEvent = useCallback((ev) => {
     if (ev.type === 'history') {
@@ -94,6 +98,7 @@ export default function GuestChat({ session, setSession, onLock }) {
       const { type, ...sets } = ev
       setGifSets(sets)
     }
+    else if (ev.type === 'call') callSignal.current?.(ev) // handshake only; see call.jsx
     else if (ev.type === 'archived') onLock() // admin archived: drop to cover site
   }, [onLock, onHistory, onMessage, onOlder, onUpdate, thread.holdScroll])
 
@@ -121,6 +126,8 @@ export default function GuestChat({ session, setSession, onLock }) {
       : label)
 
   const { ready, send } = useChatSocket(session.token, onEvent)
+  const call = useCall({ send, ready, sessionId: session.sessionId, role: 'guest', keepAlive })
+  callSignal.current = call.onSignal
 
   // Opens an unlocked segment, or pages one further back. One request per
   // segment in flight, same rule as the live thread.
@@ -256,6 +263,7 @@ export default function GuestChat({ session, setSession, onLock }) {
           {/* Compact enough to leave the nickname room on a narrow phone: one
               short label and one icon, not two text buttons. */}
           <div className="flex shrink-0 items-center gap-2">
+            <CallButton call={call} />
             <button
               onClick={newSession}
               className="rounded-full bg-chat-surface px-3 py-1.5 text-xs text-chat-muted hover:bg-chat-raised hover:text-chat-text"
@@ -271,6 +279,7 @@ export default function GuestChat({ session, setSession, onLock }) {
             </button>
           </div>
         </header>
+        <CallLayer call={call} />
   
         <div ref={thread.listRef} className="flex-1 space-y-2 overflow-y-auto px-3 py-4">
           {past.map((seg, si) => (

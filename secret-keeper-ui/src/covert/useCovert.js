@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 //   AWAY_MS  — window blurred / tab hidden / minimized (2 min grace)
 //   IDLE_MS  — window focused but no interaction (2 min)
 // Tab close/unload locks immediately (nothing to grace).
+// A live video call holds the idle clock (see keepAlive below), never the away one.
 //
 // This is the AUTH lifetime, not the SESSION lifetime - the two are unrelated
 // clocks. Here: 2 minutes, enforced client-side, and its effect is the overlay
@@ -21,6 +22,7 @@ export function useCovert() {
   const [session, setSession] = useState(null) // {token, sessionId, role, nickname}
   const idleTimer = useRef(null)
   const awayTimer = useRef(null)
+  const bumpRef = useRef(null) // the live idle-reset, while the chat is open
 
   // Reset to cover and discard the in-memory token.
   const lock = useCallback(() => {
@@ -73,6 +75,7 @@ export function useCovert() {
     const onVisibility = () => (document.hidden ? leave() : back())
 
     bump()
+    bumpRef.current = bump
     const evs = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll']
     evs.forEach((e) => window.addEventListener(e, bump, { passive: true }))
     document.addEventListener('visibilitychange', onVisibility)
@@ -81,6 +84,7 @@ export function useCovert() {
     window.addEventListener('beforeunload', lock) // tab close: immediate
 
     return () => {
+      bumpRef.current = null
       clearTimeout(idleTimer.current)
       clearTimeout(awayTimer.current)
       evs.forEach((e) => window.removeEventListener(e, bump))
@@ -91,5 +95,15 @@ export function useCovert() {
     }
   }, [view, lock])
 
-  return { view, session, openPasscode, enter, lock, setSession }
+  // Counts as an interaction for the IDLE clock only. A video call is watched,
+  // not touched, so call.jsx calls this every few seconds while a call is truly
+  // live. It is a pulse rather than a "do not lock" switch on purpose: if the
+  // call drops, hangs, or its component dies, the pulses simply stop and the two
+  // minutes run out as usual. Nothing can be left switched on.
+  //
+  // The AWAY clock is deliberately out of its reach. Leaving the tab still locks
+  // in two minutes, call or no call.
+  const keepAlive = useCallback(() => bumpRef.current?.(), [])
+
+  return { view, session, openPasscode, enter, lock, setSession, keepAlive }
 }

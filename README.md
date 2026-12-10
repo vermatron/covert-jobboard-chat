@@ -26,7 +26,8 @@ ADMIN_PASSWORD='your-secret' npm start
 ```
 
 Config via env: `PORT` (default 8080), `DATA_DIR` (default `server/data`),
-`ADMIN_PASSWORD` (the fixed admin login - set this; dev default warns if unset).
+`ADMIN_PASSWORD` (the fixed admin login - set this; dev default warns if unset),
+`ICE_SERVERS` (optional, how video calls find a path - see "Video calls").
 
 ### Codes
 
@@ -52,6 +53,8 @@ npm run codes
      → inbox of every guest thread.
 4. The chat closes back to the job board on: tab close, minimize, switching tab,
    losing window focus, or 2 minutes idle - and needs the code again to reopen.
+   A live video call is the one thing that counts as not idle (see "Video
+   calls").
 
 ## How the pieces connect
 
@@ -395,6 +398,91 @@ Thumbnails are derived data. Deleting `thumbs/` loses nothing, and
 becomes about 50 KB at `md`, and a 3 MB reaction gif becomes a few hundred KB
 at `sm`.
 
+## Video calls
+
+Either side can start a live video call from the **camera button** in the chat
+header. The other person gets a banner inside the open chat with **Accept** and
+**Decline**, and that is all they get: no sound, no notification, nothing on the
+cover site. So both people need the chat open, and for the admin that means
+having that thread open.
+
+A call to someone who is not there rings out after 30 seconds as "No answer".
+That is exactly what being ignored looks like, on purpose: the server never
+answers "not available", so the button cannot be used to find out who has the
+chat open.
+
+- **Browser to browser.** It is WebRTC. The server relays the handshake over the
+  chat socket that is already open (message type `call`, kinds `invite`,
+  `accept`, `decline`, `end`, `offer`, `answer`, `ice`) and nothing else. The
+  picture and sound never pass through the Pi.
+- **Nothing is stored.** No message, no log line, no "call ended" bubble. No
+  activity clock or seen marker moves, so a call cannot light a cover-site
+  signal, and a call that happened, rang out or was declined is recorded
+  nowhere.
+- **A tile, then an overlay.** The call is a small floating tile over the chat,
+  and the chat stays usable under it. Tap it to expand. Like the photo viewer,
+  the expanded view is an in-page overlay and not the Fullscreen API, and
+  picture-in-picture is disabled, so the video can never end up floating over
+  the job board. Controls: mic, camera, sound, minimise, end.
+- **Sound starts muted.** Phone browsers play call audio on the loudspeaker and
+  a web page cannot pick the earpiece. Tap the sound button once you know it is
+  safe. Headphones are the private route; audio follows them by itself.
+- **Needs HTTPS**, like recording, and for the same reason.
+
+### Calls and the auto lock
+
+This is the one feature that holds the idle timer, so it is worth being exact
+about how. There are two clocks in `useCovert.js` and a call treats them
+differently:
+
+- **Idle (2 min without a touch) is held**, by a heartbeat the call sends every
+  few seconds. The heartbeat goes out only while the call is live, media is
+  actually arriving, and the page is visible. It is a heartbeat and not a
+  "don't lock" switch so that it fails closed: a call that drops, hangs or
+  crashes stops sending, and the normal 2-minute lock follows from there.
+- **Away (tab hidden or window blurred, 2 min) is never held.** Hiding the page
+  also switches your camera and mic off at once, until you come back. Stay away
+  two minutes and the chat locks as it always has.
+- **30 minutes without a touch** and the heartbeat stops by itself; the tile
+  asks for a tap. Untouched, the chat locks 2 minutes later. This is what keeps
+  a phone left propped up mid-call from staying open all night.
+
+Locking, closing the tab, or losing the chat socket ends the call on both sides
+and stops the camera and mic. A live call also holds a **screen wake lock**, so
+the phone's own screen timeout does not hide the page and start the away clock.
+
+### Connecting, and what it gives away
+
+Two browsers behind home routers need help finding a path to each other. By
+default that help is a public STUN server (`stun.l.google.com:19302`), which
+sees an IP address at the start of a call and nothing else: not the site, not
+who is being called, no picture or sound.
+
+STUN alone does not get through every network. On a strict NAT, which is common
+on mobile data, the call shows "Couldn't connect". The fix is a TURN relay of
+your own. Set `ICE_SERVERS` on the server to a JSON array of `RTCIceServer`
+objects and it replaces the default list; the list rides out on the handshake,
+so there is no client change and no rebuild:
+
+```bash
+# coturn on the Pi; forward port 3478 (UDP and TCP) on the router to it
+ICE_SERVERS='[{"urls":"stun:yourname.duckdns.org:3478"},{"urls":"turn:yourname.duckdns.org:3478","username":"chat","credential":"long-random-string"}]' npm start
+```
+
+A Cloudflare Tunnel does not carry this traffic, so a relay needs the port
+forward even if the site itself is tunnelled.
+
+What a call cannot hide:
+
+- **Each side's IP address, from the other.** A direct call is a direct
+  connection. Only a relay in between changes that.
+- **The camera and microphone indicators** the phone or browser draws while
+  they are on, and the site's entry in the browser's permission settings. Voice
+  and video notes already leave both.
+
+The call lives in `secret-keeper-ui/src/covert/call.jsx`; the relay is the
+`call` branch in `server/index.js`.
+
 ## Gif catalogue
 
 The chat keeps its own gif catalogue: files on the Pi, no external API, no key,
@@ -506,7 +594,9 @@ suppress the idle timer and doesn't ping to keep the session alive. Watch a gif
 loop for two minutes without touching anything and the client locks exactly as it
 would anywhere else: viewer and chat close together, and you're back on the job
 board. The idle timer is the primary deniability control, and a media viewer
-isn't a good enough reason to poke a hole in it.
+isn't a good enough reason to poke a hole in it. (A live video call is the one
+thing that does hold it, and only while media is really flowing - see "Calls and
+the auto lock".)
 
 ## Reactions
 
@@ -555,7 +645,7 @@ cd server && npm test   # store ordering/archive, code determinism, rate limit,
                         # 1-day window, blob guard + dedup, attachment/reaction
                         # tombstone fold, gif catalogue fold, curated scoping,
                         # reply quote snapshots, restore/supersede + history rows,
-                        # unlocked history on the guest side
+                        # unlocked history on the guest side, video call relay
 ```
 
 The curated scoping and reply tests drive the real server over real WebSockets,
@@ -586,12 +676,18 @@ send, every field is at least 16px, and the document underneath cannot scroll.
 This repo has no UI harness to keep, so the walkthrough lives as a skipped test in
 `server/test.js`, next to everything else that gets checked.
 
+Video calls split the same way. The relay is covered in `server/test.js` over
+real sockets: who a call reaches, that it writes nothing and moves no signal,
+and that a closing socket hangs up. The call itself - camera, connection, the
+tile, the lock - is verified by hand in real browsers, like the full-screen
+viewer.
+
 ## Deploy on the Pi (and the one real security control)
 
 The app itself speaks plain HTTP - passcode and messages are **cleartext on the
 wire**. That's fine for LAN, but exposing the port to the internet means anyone
-on the path can read everything, and voice and video notes cannot be recorded at
-all without HTTPS. So something in front of it has to terminate TLS. Two free
+on the path can read everything, and voice and video notes cannot be recorded
+(nor a video call made) at all without HTTPS. So something in front of it has to terminate TLS. Two free
 ways, neither needing a code change:
 
 **Caddy + a DuckDNS name** (what the Pi runs now). Forward ports 80 and 443 on

@@ -334,6 +334,78 @@ function quotableFor(sessionId) {
 // the no-op it is.
 const ARCHIVED_REFUSES = new Set(['send', 'react', 'archive-attachment', 'curated'])
 
+// --- video call signalling ---------------------------------------------------
+// A call is browser to browser (WebRTC). The server's whole part is to pass the
+// handshake between the two people in one thread: who is asking, yes or no, and
+// the connection details the browsers trade. The picture and sound never come
+// through here.
+//
+// What this must not do is leave a trace or raise a signal, so it does neither:
+//  - nothing is appended to the thread and no clock or seen marker moves. A
+//    call that happened, rang out, or was declined is not recorded anywhere.
+//  - a call to someone who is not there gets NO answer rather than a "not
+//    available": the caller's side just rings out. Unanswered and absent look
+//    the same, so the call button cannot be used to probe who has the chat open.
+//  - the guest's thread is the one bound to her token, as everywhere else. The
+//    admin names a thread, and only an admin socket that has THAT thread open
+//    is offered a guest's call.
+//
+// ICE servers are how two browsers behind home routers find a path to each
+// other. The default is a public STUN server, which sees an IP address and
+// nothing more. Set ICE_SERVERS (a JSON array in RTCIceServer shape) to point
+// at your own STUN/TURN instead - no client change needed, the list rides out
+// on the handshake.
+const CALL_KINDS = new Set(['invite', 'accept', 'decline', 'end', 'offer', 'answer', 'ice'])
+const CALL_MAX_BYTES = 64 * 1024 // an SDP offer is a few KB; anything bigger is not one
+const ICE_SERVERS = (() => {
+  try {
+    const v = JSON.parse(process.env.ICE_SERVERS || '')
+    if (Array.isArray(v)) return v
+  } catch { /* unset or malformed: fall through to the default */ }
+  return [{ urls: 'stun:stun.l.google.com:19302' }]
+})()
+
+// The other side of a thread, and this socket's own side minus itself.
+function callPeers(ws, role, sessionId) {
+  const admins = [...adminSockets].filter((a) => a.openSessionId === sessionId)
+  const guests = [...(guestSockets.get(sessionId) || [])]
+  const [mine, theirs] = role === 'admin' ? [admins, guests] : [guests, admins]
+  return { theirs, siblings: mine.filter((s) => s !== ws) }
+}
+
+function relayCall(ws, role, sessionId, m, bytes) {
+  if (bytes > CALL_MAX_BYTES || !CALL_KINDS.has(m.kind)) return
+  // Only into a thread that exists and is live. Checked for both roles: a
+  // guest's token outlives her thread being archived, and an archived thread
+  // open in the admin's history panel is being read, not sat in.
+  const meta = store.getMeta(sessionId)
+  if (!meta || meta.archived) return
+  if (typeof m.callId !== 'string' || !m.callId || m.callId.length > 64) return
+  // Rebuilt field by field: only what a handshake needs goes across.
+  const out = { type: 'call', sessionId, kind: m.kind, callId: m.callId }
+  if (m.kind === 'offer' || m.kind === 'answer') out.sdp = String(m.sdp || '')
+  if (m.kind === 'ice') out.candidate = m.candidate && typeof m.candidate === 'object' ? m.candidate : null
+  if (m.kind === 'invite' || m.kind === 'accept') out.iceServers = ICE_SERVERS
+  const { theirs, siblings } = callPeers(ws, role, sessionId)
+  sendTo(theirs, out)
+  // The same person in a second tab: tell it the ringing was dealt with here.
+  if (m.kind === 'accept' || m.kind === 'decline') sendTo(siblings, { ...out, mine: true })
+  // Remembered so a socket that dies mid-call can hang up for its owner.
+  if (m.kind === 'invite' || m.kind === 'accept') ws.call = { role, sessionId, callId: m.callId }
+  else if (m.kind === 'end' || m.kind === 'decline') ws.call = null
+}
+
+// A socket that closes takes its call with it: locking the chat, closing the
+// tab and losing the network all end here, and the other person should see the
+// call stop rather than a frozen picture. A stale callId is ignored client-side.
+function hangUpOnClose(ws) {
+  ws.on('close', () => {
+    if (!ws.call) return
+    const { role, sessionId, callId } = ws.call
+    sendTo(callPeers(ws, role, sessionId).theirs, { type: 'call', sessionId, kind: 'end', callId })
+  })
+}
+
 // Liveness probe. A phone that backgrounds the browser can leave the client
 // holding a socket that looks open and is dead, so on coming back it asks the
 // socket to prove itself (see useChatSocket.js). Answered for both roles, and
@@ -345,9 +417,11 @@ wss.on('connection', (ws, req, auth) => {
   if (auth.role === 'admin') {
     adminSockets.add(ws)
     ws.on('close', () => adminSockets.delete(ws))
+    hangUpOnClose(ws)
     ws.on('message', async (raw) => {
       const m = JSON.parse(raw)
       if (m.type === 'ping') return ws.send(PONG)
+      if (m.type === 'call') return relayCall(ws, 'admin', m.sessionId, m, raw.length)
       // Reading an archived thread must not be able to turn into writing one.
       // Guarded here rather than only in the UI because the client is not the
       // thing being trusted, and because a write would bump lastActivityAt on a
@@ -471,9 +545,12 @@ wss.on('connection', (ws, req, auth) => {
   // guest: bound to exactly one session, blind to all others
   const { sessionId } = auth
   bindGuest(ws, sessionId)
+  hangUpOnClose(ws)
   ws.on('message', async (raw) => {
     const m = JSON.parse(raw)
     if (m.type === 'ping') return ws.send(PONG)
+    // Her own thread only: m.sessionId, if present, is ignored.
+    if (m.type === 'call') return relayCall(ws, 'guest', sessionId, m, raw.length)
     if (m.type === 'send') {
       // Same server-side resolution as the admin path. `sessionId` is the one
       // bound to this token, so the curated check is against THIS guest's

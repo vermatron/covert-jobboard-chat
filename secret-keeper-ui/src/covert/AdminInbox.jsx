@@ -9,10 +9,11 @@ import { SessionHistory } from './SessionHistory.jsx'
 import { useChatViewport } from './viewport.js'
 import { useTripleTap } from './tripleTap.js'
 import { useThread, LoadEarlier } from './thread.jsx'
+import { useCall, CallButton, CallLayer } from './call.jsx'
 import { dayLabel, fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
-export default function AdminInbox({ session, onLock }) {
+export default function AdminInbox({ session, onLock, keepAlive }) {
   const [sessions, setSessions] = useState([])
   const [openId, setOpenId] = useState(null)
   // The open thread, paged - see thread.jsx. Only ever one thread at a time.
@@ -36,6 +37,8 @@ export default function AdminInbox({ session, onLock }) {
   const { style: viewportStyle } = useChatViewport()
 
   const pendingOpen = useRef(false) // set when we start a new chat; adopt next history
+  // Same loop as the guest side: the call needs `send`, the socket needs onEvent.
+  const callSignal = useRef(null)
 
   const onEvent = useCallback((ev) => {
     if (ev.type === 'inbox') setSessions(ev.sessions)
@@ -63,6 +66,10 @@ export default function AdminInbox({ session, onLock }) {
       onOlder(ev)
     } else if (ev.type === 'update' && ev.sessionId === openIdRef.current) {
       onUpdate(ev)
+    // The server only offers a call to a socket that has that thread open; this
+    // covers the moment between leaving a thread and the server hearing of it.
+    } else if (ev.type === 'call' && ev.sessionId === openIdRef.current) {
+      callSignal.current?.(ev)
     }
   }, [onHistory, onMessage, onOlder, onUpdate])
 
@@ -70,9 +77,13 @@ export default function AdminInbox({ session, onLock }) {
   // this socket was looking at: the inbox arrives by itself, the open thread
   // does not. Asking for it again also brings anything that landed while the
   // socket was down, and onHistory keeps the reader's place when it overlaps.
-  const { send } = useChatSocket(session.token, onEvent, () => {
+  const { ready, send } = useChatSocket(session.token, onEvent, () => {
     if (openIdRef.current) send({ type: 'open', sessionId: openIdRef.current })
   })
+  // A call belongs to the open thread: opening another one, or none, ends it.
+  // An archived thread is read-only, and a call is not reading.
+  const call = useCall({ send, ready, sessionId: openArchived ? null : openId, role: 'admin', keepAlive })
+  callSignal.current = call.onSignal
 
   function open(id, archived = false) {
     setOpenId(id); openIdRef.current = id
@@ -268,6 +279,7 @@ export default function AdminInbox({ session, onLock }) {
         </aside>
 
         <div className="relative flex min-w-0 flex-1 flex-col">
+          <CallLayer call={call} peerName={openNick} />
           {/* Positioned relative to this column, so on a wide screen the panel
               covers the thread and leaves the inbox alongside it. It outlives the
               open thread on purpose: archiving the thread you are reading from the
@@ -314,6 +326,7 @@ export default function AdminInbox({ session, onLock }) {
                     </button>
                   ) : (
                     <>
+                      <CallButton call={call} />
                       <button
                         onClick={toggleCurated}
                         aria-pressed={curatedActive}

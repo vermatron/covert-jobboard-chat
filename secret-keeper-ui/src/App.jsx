@@ -9,7 +9,7 @@ import { useCovert } from './covert/useCovert'
 import { useTripleTap } from './covert/tripleTap'
 
 function App() {
-  const { view, session, openPasscode, enter, lock, setSession } = useCovert()
+  const { view, session, openPasscode, enter, lock, setSession, keepAlive } = useCovert()
 
   // 3 clicks within 1.2s on the hidden trigger opens the passcode.
   const onSecret = useTripleTap(openPasscode)
@@ -26,10 +26,10 @@ function App() {
 
       {view === 'passcode' && <Passcode onEnter={enter} onClose={lock} />}
       {view === 'chat' && session?.role === 'guest' && (
-        <GuestChat session={session} setSession={setSession} onLock={lock} />
+        <GuestChat session={session} setSession={setSession} onLock={lock} keepAlive={keepAlive} />
       )}
       {view === 'chat' && session?.role === 'admin' && (
-        <AdminInbox session={session} onLock={lock} />
+        <AdminInbox session={session} onLock={lock} keepAlive={keepAlive} />
       )}
     </Router>
   )
