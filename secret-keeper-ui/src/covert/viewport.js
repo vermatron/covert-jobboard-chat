@@ -43,15 +43,9 @@ export function useVisualViewport() {
   return vp
 }
 
-// For a chat overlay: the geometry to pin it to the visible area, plus a lock on
-// the document scroll for as long as the chat is mounted.
-//
-// The lock is half the fix. Sizing the overlay to the visual viewport keeps the
-// composer above the keyboard, but Safari will still scroll the document under
-// the overlay - and that scroll is what opens the gap. With the document unable
-// to scroll and the focused field already visible, it has no reason to try.
-export function useChatViewport() {
-  const vp = useVisualViewport()
+// Stops the document behind an overlay from scrolling, for as long as the
+// overlay is mounted, and hands the scroll position back on close.
+export function useBodyLock() {
   // Read during render, which is before React commits anything and therefore
   // before any field can be focused. Focus happens during the commit, and a
   // browser chasing a focused field scrolls the document - read in the effect,
@@ -95,6 +89,18 @@ export function useChatViewport() {
       window.scrollTo(0, y)
     }
   }, [])
+}
+
+// For a chat overlay: the geometry to pin it to the visible area, plus a lock on
+// the document scroll for as long as the chat is mounted.
+//
+// The lock is half the fix. Sizing the overlay to the visual viewport keeps the
+// composer above the keyboard, but Safari will still scroll the document under
+// the overlay - and that scroll is what opens the gap. With the document unable
+// to scroll and the focused field already visible, it has no reason to try.
+export function useChatViewport() {
+  const vp = useVisualViewport()
+  useBodyLock()
 
   // No visualViewport (an old browser): fall back to whatever `inset-0` does,
   // which is what shipped before and is correct on a desktop.

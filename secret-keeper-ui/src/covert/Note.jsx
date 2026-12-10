@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useChatViewport } from './viewport.js'
+import { useBodyLock } from './viewport.js'
 
 // A one-way box: type, give the code, send. It opens from the cover site (three
 // taps on the footer's brand name) and is for the moment when opening the chat
@@ -23,7 +23,7 @@ export default function Note({ onClose }) {
   const [code, setCode] = useState('')
   const [err, setErr] = useState(false)
   const [busy, setBusy] = useState(false)
-  const { style: viewportStyle } = useChatViewport()
+  useBodyLock()
 
   async function submit(e) {
     e.preventDefault()
@@ -46,8 +46,14 @@ export default function Note({ onClose }) {
 
   return (
     <div
-      className="fixed inset-x-0 top-0 z-50 flex h-full items-center justify-center bg-black/70 backdrop-blur-sm"
-      style={viewportStyle}
+// A plain full-screen layer that never moves, with the card near the
+      // top on a phone. It used to be sized to the visible area and centred
+      // in it, so the card slid every time the keyboard changed height (it
+      // does between Name and Code) or closed - and iOS does not redraw the
+      // caret or keep a tap alive when the field under it slides: the caret
+      // sat over the button and the first tap on it was lost. Near the top,
+      // the card is clear of the keyboard without having to follow it.
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/70 pb-4 pt-[min(6vh,3rem)] backdrop-blur-sm sm:items-center sm:pt-4"
       onClick={onClose}
     >
       <form
