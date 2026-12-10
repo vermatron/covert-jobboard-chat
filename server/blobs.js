@@ -39,11 +39,12 @@ import crypto from 'node:crypto'
 import sharp from 'sharp'
 
 const MAX_BYTES = 10 * 1024 * 1024 // 10 MB, images
-// Voice and video notes recorded in the page. The client caps a recording at 90
-// seconds and asks the encoder for about 1 Mbit/s, which lands near 12 MB, but
-// a browser is free to ignore the bitrate hint (Safari has), so the cap leaves
-// room for that instead of bouncing an honest recording.
-const MAX_MEDIA_BYTES = 50 * 1024 * 1024
+// Voice and video notes recorded in the page. The client caps a video note at
+// 3 minutes (a voice note at 10) and asks the encoder for about 1 Mbit/s,
+// which lands near 24 MB, but a browser is free to ignore the bitrate hint
+// (Safari has), so the cap leaves room for that instead of bouncing an honest
+// recording.
+const MAX_MEDIA_BYTES = 150 * 1024 * 1024
 const EXT = { // allowlist: MIME -> extension. Anything not here is rejected.
   'image/png': 'png',
   'image/jpeg': 'jpg',

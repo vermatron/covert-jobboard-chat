@@ -10,8 +10,10 @@
 //  - The auth timers in useCovert.js are NOT touched, and must not be taught
 //    about video. A tap inside a cross-origin iframe blurs our window, which
 //    starts AWAY_MS, and touches in there never reach the idle listeners. So
-//    watching without touching the chat locks it within two minutes. That is
-//    the right way round: it fails closed, and "a reel is playing" must never
+//    watching without touching the chat closes it, and reloads the homepage,
+//    fifteen seconds after the tap (on browsers where an iframe tap blurs the
+//    window - desktop ones do). That is short enough to cut a reel off, and it
+//    is still the right way round: it fails closed, and "a reel is playing" must never
 //    become a way to hold the chat open. Tapping anywhere in the chat gives
 //    the window its focus back and cancels the away timer as usual.
 //  - The player is rendered INLINE, in the chat tree. No portal and no

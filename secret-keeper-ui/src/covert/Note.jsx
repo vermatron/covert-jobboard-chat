@@ -5,8 +5,9 @@ import { useChatViewport } from './viewport.js'
 // taps on the footer's brand name) and is for the moment when opening the chat
 // is more than the message is worth. It shows nothing back - no thread, no
 // reply, no name - and holds no token. It is still a view in useCovert.js, so
-// the chat's two clocks apply: two minutes idle or two minutes away and it is
-// gone, words and all, back to the cover site. Sending does the same.
+// the chat's two clocks apply: two minutes idle closes it, fifteen seconds away
+// closes it and reloads the homepage, and either way the words go with it.
+// Sending lands back on the cover site too.
 //
 // It is not a way round the passcode: the server wants the same day code a
 // sign-in wants, on the same route with the same attempt limit (see "Cover

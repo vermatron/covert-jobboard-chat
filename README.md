@@ -50,8 +50,14 @@ npm run codes
    - **Guest**: enter a name + today's guest code → your private 1:1 chat.
    - **Admin**: click the faint `·` at the bottom of the box, enter the admin code
      → inbox of every guest thread.
-4. The chat closes back to the job board on: tab close, minimize, switching tab,
-   losing window focus, or 2 minutes idle - and needs the code again to reopen.
+4. The chat closes back to the job board on: tab close, 15 seconds minimized, on
+   another tab or with the window out of focus (this one also reloads the
+   homepage), a lost connection, or 2 minutes idle - and needs the code again to
+   reopen. Two exceptions, both in `awayHold.js`: the 15 seconds are not counted
+   while a note is being recorded or uploaded with the page showing, or while
+   the camera or photo picker opened by the attach button is up; and the 2
+   minutes are not counted while a note is being recorded, uploaded or played.
+   A locked phone stops a recording, so it is 15 seconds like any other absence.
 
 ## How the pieces connect
 
@@ -338,11 +344,12 @@ and microphone on a secure page, so on `http://<pi>:3000` the microphone is not
 drawn and the slot is the send button it always was. Notes other people sent
 still play there.
 
-- **Length**: 90 seconds at most. That is deliberately under the 2-minute idle
-  lock, so the tap that starts a recording (or plays one) always outlives it and
-  the idle timer needs no exception. Do not raise it past the idle window.
-- **Size**: up to 50 MB per recording. The recorder asks for about 1 Mbit/s, so
-  a full-length video note is normally near 12 MB.
+- **Length**: 3 minutes for a video note, 10 minutes for a voice note. Both are
+  longer than the 2-minute idle lock, so the idle clock does not run while a
+  note is being recorded, uploaded or played, and starts again from zero when
+  that ends.
+- **Size**: up to 150 MB per recording. The recorder asks for about 1 Mbit/s, so
+  a full-length video note is normally near 24 MB and a voice note near 5 MB.
 - **Format**: whatever the recording browser can produce that the most devices
   can play: H.264/AAC mp4 where available, otherwise webm (ogg for Firefox
   voice). An iPhone older than iOS 17.4 cannot play webm; the bubble says
@@ -438,7 +445,7 @@ control, and the server has no code path for one.
 It's **not a third clock** (see "Two clocks, and they are unrelated" above). It
 isn't time-based at all - just a flag on the thread's metadata. So:
 
-- it holds straight through the 2-minute away timer and every re-auth, because
+- it holds straight through the away timer and every re-auth, because
   those hand you back the *same* thread;
 - it survives a server restart, since it sits on disk with the rest of the
   session metadata;
@@ -834,7 +841,7 @@ Text only, trimmed, capped at 4000 characters; no attachments, quote or gif. The
 admin's note also counts as an admin login for the last-seen timestamp.
 
 The box is a view like the chat, so the same two clocks apply: two minutes idle,
-two minutes away, and it closes back onto the cover site, as it does after a
+fifteen seconds away (which also reloads the homepage), and it closes back onto the cover site, as it does after a
 successful send. A failed send keeps the typed words in the box.
 
 What it gives up: a message box now exists on the cover site for anyone who
@@ -864,7 +871,7 @@ auth routes and 404s without the right code (see "Cover notes").
 
 **Links in chat, as links.** URLs are styled like links and are **not**
 clickable, on purpose: tapping one navigates away from the page, which trips the
-2-minute away timer, closes the overlay, and discards the token. A feature whose
+15-second away timer, closes the overlay, and discards the token. A feature whose
 main effect is to end your session isn't worth it. The 🔗 control beside the
 timestamp copies the URL instead, which is the supported way to open one - paste
 it wherever you like. There is no `<a>` anywhere inside the chat, and

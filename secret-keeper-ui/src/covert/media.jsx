@@ -16,21 +16,26 @@
 //     background, and lock() unmounting the chat - goes through release(),
 //     which stops every track. A chat that locked with the camera still live
 //     would be the worst failure this feature could have.
-//  3. The idle timer is NOT suppressed, same as the image viewer (see
-//     attachments.jsx). Instead a recording is capped below IDLE_MS, so the tap
-//     that starts one always outlives it, and the tap that plays one does too.
-//     Do not raise MAX_SECONDS past the idle window without rethinking that.
+//  3. A recording can be longer than the idle window (IDLE_MS, two minutes),
+//     so the idle clock is held while one is being made, uploaded or played
+//     (awayHold.js) and starts again from zero afterwards. Only for those:
+//     a recorder sitting open, a take waiting in review and a paused note
+//     hold nothing. Each hold ends on its own, at MAX_SECONDS or at the end
+//     of the note.
 
 import { useEffect, useRef, useState } from 'react'
+import { holdAway, holdIdle } from './awayHold.js'
 import {
   ArrowPathIcon, ArrowsPointingInIcon, ArrowsPointingOutIcon, MicrophoneIcon, PaperAirplaneIcon, PauseIcon, PlayIcon,
   StopIcon, TrashIcon, VideoCameraIcon, XMarkIcon,
 } from '@heroicons/react/24/solid'
 
-export const MAX_SECONDS = 90 // must stay under IDLE_MS (2 min) in useCovert.js
+// Longest take, in seconds. Longer than the idle window: see rule 3 above.
+export const MAX_SECONDS = { audio: 10 * 60, video: 3 * 60 }
 
 // Asked for, not guaranteed: a browser may ignore the hint. 1 Mbit/s of video
-// is about 12 MB for a full-length note, comfortably inside the server's cap.
+// is about 24 MB for a full-length note, comfortably inside the server's cap.
+// A full-length voice note is about 5 MB.
 const VIDEO_BPS = 1_000_000
 const AUDIO_BPS = 64_000
 const VIDEO_TIMESLICE_MS = 1000 // see start(): Safari freezes video without one
@@ -112,6 +117,26 @@ export function Recorder({ onSend, onClose }) {
   const [take, setTake] = useState(null) // { file, url, seconds, kind }
   const [error, setError] = useState(null)
   const [sent, setSent] = useState(0) // 0..1 of the upload, while 'sending'
+
+  // The away clock (useCovert.js) is not counted while this is in use: the
+  // camera is open, a take is being recorded or is on its way up. A click on
+  // another window in the middle of a video note should not cost the note.
+  // That holds only while the page is showing. A locked phone or a switch to
+  // another app hides the page, which stops the recording (below) and lets
+  // the hold go, and the fifteen seconds run from there. An upload already
+  // under way is the exception: it is held until it finishes.
+  const [hidden, setHidden] = useState(() => document.hidden)
+  useEffect(() => {
+    const on = () => setHidden(document.hidden)
+    document.addEventListener('visibilitychange', on)
+    return () => document.removeEventListener('visibilitychange', on)
+  }, [])
+  const busy = phase === 'sending'
+    || (!hidden && (phase === 'recording' || (mode === 'video' && phase === 'ready')))
+  useEffect(() => (busy ? holdAway() : undefined), [busy])
+  // And the idle clock, for a take longer than two minutes or a slow upload.
+  const working = phase === 'recording' || phase === 'sending'
+  useEffect(() => (working ? holdIdle() : undefined), [working])
 
   const streamRef = useRef(null)
   const recorderRef = useRef(null)
@@ -195,7 +220,10 @@ export function Recorder({ onSend, onClose }) {
     const type = pickType(mode)
     if (!type) { setError('This browser cannot record that.'); return }
     try {
-      const stream = streamRef.current ?? await acquire(mode, facing)
+      // The microphone prompt takes the window's focus while it is answered.
+      const free = holdAway()
+      let stream
+      try { stream = streamRef.current ?? await acquire(mode, facing) } finally { free() }
       if (!stream) return
       // Record was pressed before the preview's own request came back: this
       // stream replaced it, so the preview has to be pointed at this one.
@@ -212,7 +240,7 @@ export function Recorder({ onSend, onClose }) {
       rec.ondataavailable = (e) => { if (e.data?.size) chunks.push(e.data) }
       rec.onstop = () => {
         clearInterval(tick.current)
-        const seconds = Math.min(MAX_SECONDS, (performance.now() - startedAt.current) / 1000)
+        const seconds = Math.min(MAX_SECONDS[kind], (performance.now() - startedAt.current) / 1000)
         release() // the light goes off the moment recording ends, not on send
         if (!alive.current) return
         const mime = (rec.mimeType || type).split(';')[0]
@@ -243,7 +271,7 @@ export function Recorder({ onSend, onClose }) {
       tick.current = setInterval(() => {
         const s = (performance.now() - startedAt.current) / 1000
         setElapsed(s)
-        if (s >= MAX_SECONDS) stop()
+        if (s >= MAX_SECONDS[kind]) stop()
       }, 200)
     } catch (e) {
       release()
@@ -344,7 +372,7 @@ export function Recorder({ onSend, onClose }) {
             <span className="h-11 w-11 shrink-0" />
             <p className="flex min-w-0 flex-1 items-center justify-center gap-2 text-sm tabular-nums text-chat-text" aria-live="off">
               <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
-              {clock(elapsed)} <span className="text-chat-muted">/ {clock(MAX_SECONDS)}</span>
+              {clock(elapsed)} <span className="text-chat-muted">/ {clock(MAX_SECONDS[mode])}</span>
             </p>
             <button
               type="button"
@@ -469,6 +497,8 @@ function NotePlayer({ kind, seconds, load, keepUrl }) {
   const [state, setState] = useState('idle') // 'idle' | 'loading' | 'ready' | 'error'
   const [url, setUrl] = useState(null)
   const [playing, setPlaying] = useState(false)
+  // A note can run longer than the idle window; listening is not idling.
+  useEffect(() => (playing ? holdIdle() : undefined), [playing])
   const [pos, setPos] = useState(0)
   const [total, setTotal] = useState(seconds || 0)
   const [full, setFull] = useState(false)

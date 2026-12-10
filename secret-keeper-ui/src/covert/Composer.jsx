@@ -4,6 +4,7 @@ import { Recorder, canRecord, mediaLabel } from './media.jsx'
 import { GifButton } from './gifs.jsx'
 import { cleanText } from './links.js'
 import { useVisualViewport } from './viewport.js'
+import { holdAway, holdIdle } from './awayHold.js'
 
 // The composer, shared by GuestChat and AdminInbox.
 //
@@ -55,7 +56,7 @@ export function Composer({
           onChange={onPickFile}
           className="hidden"
         />
-        <IconButton onClick={() => fileRef.current?.click()} label="Attach image">
+        <IconButton onClick={() => openPicker(fileRef.current)} label="Attach image">
           <PhotoIcon className="h-5 w-5" />
         </IconButton>
         <GifButton onClick={onToggleGifs} active={gifsOpen} />
@@ -143,4 +144,33 @@ function ReplyPreview({ replyTo, self, peerName, onCancel }) {
       </button>
     </div>
   )
+}
+
+// The photo picker takes the window's focus on a desktop and can hide the page
+// on a phone, and choosing a photo takes longer than fifteen seconds - longer
+// still when the phone offers its camera. So the away clock is held
+// (awayHold.js) from the tap until the picker is done:
+// a file chosen, the picker cancelled, or - for browsers with no `cancel`
+// event - focus back on the page. Whichever comes first releases it, and ten
+// minutes releases it regardless, so a picker left open is not a way to
+// stay signed in.
+function openPicker(input) {
+  if (!input) return
+  const release = holdAway()
+  const wake = holdIdle() // a photo can take more than two idle minutes too
+  const done = () => {
+    clearTimeout(timer)
+    input.removeEventListener('change', done)
+    input.removeEventListener('cancel', done)
+    window.removeEventListener('focus', late)
+    release()
+    wake()
+  }
+  // After useCovert's own focus handler has read the hold, not before it.
+  const late = () => setTimeout(done, 0)
+  const timer = setTimeout(done, 10 * 60 * 1000)
+  input.addEventListener('change', done)
+  input.addEventListener('cancel', done)
+  window.addEventListener('focus', late)
+  input.click()
 }
