@@ -120,7 +120,7 @@ export default function GuestChat({ session, setSession, onLock }) {
       ? `${label} · ${span(blocks[i].firstTs, blocks[i].lastTs)}`
       : label)
 
-  const { ready, send } = useChatSocket(session.token, onEvent)
+  const { ready, send } = useChatSocket(session.token, onEvent, onLock)
 
   // Opens an unlocked segment, or pages one further back. One request per
   // segment in flight, same rule as the live thread.
@@ -171,9 +171,7 @@ export default function GuestChat({ session, setSession, onLock }) {
     e.preventDefault()
     if (!text.trim()) return
     // Only the id travels; the server builds the quote from its own record.
-    // Not sent (the socket is mid-reconnect): keep the text in the box rather
-    // than clearing a message that went nowhere.
-    if (!send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })) return
+    send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })
     setText('')
     setReplyTo(null)
     // Keeps the keyboard up for the next message. The send button already
