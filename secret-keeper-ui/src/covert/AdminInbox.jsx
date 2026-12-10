@@ -12,7 +12,7 @@ import { useThread, LoadEarlier } from './thread.jsx'
 import { dayLabel, fmt } from './time.js'
 
 // Admin hub: list of all guest threads + a reply pane. Sees everything.
-export default function AdminInbox({ session, onLock }) {
+export default function AdminInbox({ session, onLock, onDropped = onLock }) {
   const [sessions, setSessions] = useState([])
   const [openId, setOpenId] = useState(null)
   // The open thread, paged - see thread.jsx. Only ever one thread at a time.
@@ -66,7 +66,7 @@ export default function AdminInbox({ session, onLock }) {
     }
   }, [onHistory, onMessage, onOlder, onUpdate])
 
-  const { send } = useChatSocket(session.token, onEvent, onLock)
+  const { send } = useChatSocket(session.token, onEvent, onDropped)
 
   function open(id, archived = false) {
     setOpenId(id); openIdRef.current = id
@@ -142,7 +142,8 @@ export default function AdminInbox({ session, onLock }) {
     e.preventDefault()
     if (!text.trim() || !openId) return
     // Only the id travels; the server builds the quote from its own record.
-    send({ type: 'send', sessionId: openId, text: text.trim(), replyToId: replyTo?.id })
+    // Not sent: the connection is gone and the chat is closing (useChatSocket).
+    if (!send({ type: 'send', sessionId: openId, text: text.trim(), replyToId: replyTo?.id })) return
     setText('')
     setReplyTo(null)
     inputRef.current?.focus() // keeps the keyboard up, same reason as the guest side

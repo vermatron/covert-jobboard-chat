@@ -169,8 +169,8 @@ function Quote({ quote, label, own, onJump }) {
 
 // URLs get link styling and NO href, deliberately. An <a> without a target
 // navigates the SPA away and takes the chat with it; one with target="_blank"
-// backgrounds the tab, which fires visibilitychange and starts AWAY_MS - two
-// minutes later you are locked out. Copying the link is the supported way to
+// backgrounds the tab, which fires visibilitychange and starts AWAY_MS -
+// fifteen seconds later the chat is closed and the page reloaded. Copying the link is the supported way to
 // open it, which is what the 🔗 control beside the timestamp is for. Do not
 // "fix" this by wrapping it in an anchor.
 //

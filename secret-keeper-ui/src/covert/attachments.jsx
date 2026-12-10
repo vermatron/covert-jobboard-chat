@@ -166,7 +166,8 @@ function Thumb({ a, src, onOpen }) {
 //     full-screen image sitting over the job board with nothing behind it -
 //     the worst failure state this app has.
 //   - window.open / target="_blank": backgrounds the tab, so visibilitychange
-//     starts AWAY_MS and locks you out in two minutes. It also puts
+//     starts AWAY_MS: fifteen seconds later the chat is closed and the page
+//     reloaded. It also puts
 //     /api/blob/<id>?token=<token> in the address bar and browser history.
 //   - requestFullscreen(): stays in-page but fires resize/fullscreenchange and
 //     can shuffle focus, risking a blur that starts the away timer mid-watch.

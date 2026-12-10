@@ -127,7 +127,7 @@ function bindGuest(ws, sessionId) {
 //
 // A message delivered to a socket that is open AND looking at this thread has
 // been seen. These two predicates are what "looking at it" means here; the
-// 2-minute away timer is what makes an open socket a fair proxy for presence
+// 15-second away clock is what makes an open socket a fair proxy for presence
 // (an idle or blurred client is disconnected, not sitting there unread).
 function guestIsLive(sessionId) {
   for (const ws of guestSockets.get(sessionId) || []) if (ws.readyState === ws.OPEN) return true

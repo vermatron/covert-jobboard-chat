@@ -23,7 +23,7 @@ function DayDivider({ label }) {
 
 // Guest 1:1 chat. Sees only its own thread. "New session" mints a fresh
 // server session (previous ones are not loaded, per the 1-day rule).
-export default function GuestChat({ session, setSession, onLock }) {
+export default function GuestChat({ session, setSession, onLock, onDropped = onLock }) {
   // Older conversations the admin has handed back, oldest first. Each arrives
   // as a header (day, span, count) with no messages; she pages one in when she
   // asks. Empty is the normal case: this side forgets by default.
@@ -120,7 +120,7 @@ export default function GuestChat({ session, setSession, onLock }) {
       ? `${label} · ${span(blocks[i].firstTs, blocks[i].lastTs)}`
       : label)
 
-  const { ready, send } = useChatSocket(session.token, onEvent, onLock)
+  const { ready, send } = useChatSocket(session.token, onEvent, onDropped)
 
   // Opens an unlocked segment, or pages one further back. One request per
   // segment in flight, same rule as the live thread.
@@ -171,7 +171,10 @@ export default function GuestChat({ session, setSession, onLock }) {
     e.preventDefault()
     if (!text.trim()) return
     // Only the id travels; the server builds the quote from its own record.
-    send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })
+    // Not sent: the connection is gone, and the socket hook is already taking
+    // the chat down. Leave the box alone rather than clear words that went
+    // nowhere.
+    if (!send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })) return
     setText('')
     setReplyTo(null)
     // Keeps the keyboard up for the next message. The send button already
