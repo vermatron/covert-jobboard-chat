@@ -84,6 +84,11 @@ export const isRecording = (a) => a?.kind === 'audio' || a?.kind === 'video'
 export function mediaLabel(kind) {
   if (kind === 'audio') return '🎤 Voice note'
   if (kind === 'video') return '🎥 Video note'
+  // The server files a widget message under the same media label, with its
+  // widget kind in the media slot.
+  if (kind === 'countdown') return '⏳ Countdown'
+  if (kind === 'question') return '❓ Question'
+  if (kind === 'ttt' || kind === 'game') return '🎮 Game'
   return '📷 Photo'
 }
 

@@ -535,6 +535,41 @@ A reaction is deliberately **not** a message. It doesn't advance the 1-day
 session clock and doesn't flip the green icons, so a stale thread can't be kept
 alive, or a signal raised, by tapping an emoji.
 
+## Effects and shared things
+
+The composer's "+" opens a sheet above it. GIFs are its first tab (the GIF
+button it replaced), and the rest are these.
+
+**Effects.** Pick Confetti or Hearts and a chip appears above the field; the
+next text message carries it (`effect` on the `send` frame, stored on the record
+only when it is one of those two). It plays once over the thread when the
+message is first seen: on arrival if the chat is open, otherwise the next time
+the thread is opened, and then only for the newest unseen one so a backlog does
+not stack. The sender sees it once too. Which ones have played is kept in
+memory, never in storage; the sparkle on the bubble replays it. With "reduce
+motion" on it is a brief still burst.
+
+**Shared things** are messages whose body is a small widget. The server
+validates each one and is the only authority on its state; what either side
+does to one is an append-only `widget-event` row folded on read, like a
+reaction. A valid action counts as activity from that side, so it lights the
+unread signal on the cover site the way a message does ("your move").
+
+- **Countdown**: a title (up to 80 characters) and a moment up to five years
+  ahead. Both sides see the time left, ticking, and "It's here" at zero.
+- **Question**: the question of the day (one per thread per day, picked by the
+  New York date from the list in `server/questions.js`) or one typed in (up to
+  200 characters). Each side answers once, in up to 500 characters, and an
+  answer is final. Neither sees the other's until both have answered: the
+  other side's text is held back on every path a message leaves the server by,
+  and only the fact that they have answered is sent.
+- **Tic-tac-toe**: whoever starts it is X and moves first. Turn order, taken
+  cells and the end of the game are enforced on the server.
+
+Archived threads and the past threads handed back to a guest show these without
+controls. `npm run chats -- show <id>` prints a widget as `[kind: title]` and,
+like any reader without a side, never an unrevealed answer.
+
 ## Housekeeping: moving things out of `server/data` (and back)
 
 Two tasks shrink `server/data` without deleting anything. Both move files into a backup folder and write a log of what went where, and a third task moves them back. Stop the server first: it keeps `sessions.json` in memory and would write moved chats straight back on its next save. The CLI refuses to run while something is listening on `PORT`, unless you pass `--force`.

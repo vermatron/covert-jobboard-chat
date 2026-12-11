@@ -105,6 +105,13 @@ export function useThread({ also } = {}) {
 
   const onUpdate = useCallback((ev) => {
     if (!ev.message) return
+    // In place, with one exception: the newest bubble growing while the
+    // reader is at the bottom (the other answer to a question arriving, a
+    // game ending). Without following, its new last lines land under the
+    // composer. Anywhere else in the thread an update still moves nothing.
+    const el = listRef.current
+    const atBottom = el && el.scrollHeight - el.scrollTop - el.clientHeight < 60
+    if (atBottom && rendered.current.at(-1)?.id === ev.message.id) scrollIntent.current = 'bottom'
     setMessages((m) => m.map((x) => (x.id === ev.message.id ? ev.message : x)))
   }, [])
 

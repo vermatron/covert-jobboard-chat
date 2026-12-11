@@ -35,7 +35,9 @@ if (cmd === 'list') {
   if (!msgs.length) { console.log('No messages (unknown or empty session).'); process.exit(0) }
   for (const m of msgs) {
     const atts = m.attachments?.map((a) => `[${a.archived ? 'removed ' : ''}${a.name}]`).join(' ') || ''
-    console.log(`[${when(m.ts)}] ${m.from}: ${m.text} ${atts}`.trimEnd())
+    // A shared thing (countdown, question, game) has no text of its own.
+    const thing = m.widget ? `[${m.widget.kind}${m.widget.title ? ': ' + m.widget.title : ''}${m.widget.q ? ': ' + m.widget.q : ''}]` : ''
+    console.log(`[${when(m.ts)}] ${m.from}: ${m.text} ${thing} ${atts}`.replace(/ +/g, ' ').trimEnd())
   }
 } else if (cmd === 'restore') {
   if (!arg) { console.error('usage: restore <sessionId>'); process.exit(1) }

@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { MicrophoneIcon, PaperAirplaneIcon, PhotoIcon, XMarkIcon } from '@heroicons/react/24/solid'
 import { Recorder, canRecord, mediaLabel } from './media.jsx'
-import { GifButton } from './gifs.jsx'
+import { ExtrasButton } from './extras.jsx'
+import { EFFECT_ICON, EFFECT_LABEL } from './effects.jsx'
+import { widgetLabel } from './widgets.jsx'
 import { cleanText } from './links.js'
 import { useVisualViewport } from './viewport.js'
 import { holdAway, holdIdle } from './awayHold.js'
@@ -21,6 +23,12 @@ import { holdAway, holdIdle } from './awayHold.js'
 // happens to a picked file (the admin files it under a gif shelf), and what the
 // send payload looks like. There is no branch in here on which chat is hosting.
 //
+// The GIF button became a "+" (extras.jsx) that opens a sheet holding GIFs,
+// message effects and the shared widgets. It took the GIF button's place
+// rather than joining it, so the row is still three fixed buttons and the
+// field. A chosen effect is shown as a chip ABOVE the row, never in it, for the
+// same reason: the row has no spare width.
+//
 // Voice and video notes add NO button to the row, because the row has no room
 // for one at 320px. The send button's slot shows a microphone while the draft
 // is empty - there is nothing to send then anyway - and tapping it swaps the
@@ -29,7 +37,7 @@ import { holdAway, holdIdle } from './awayHold.js'
 // Without that prop, or on a page that cannot record (plain HTTP), the slot is
 // the send button it always was.
 export function Composer({
-  text, setText, onSubmit, onPickFile, onToggleGifs, gifsOpen,
+  text, setText, onSubmit, onPickFile, onToggleExtras, extrasOpen, effect, onClearEffect,
   placeholder, replyTo, self, peerName, onCancelReply, inputRef, fileRef,
   onSendRecording,
 }) {
@@ -47,6 +55,20 @@ export function Composer({
       style={{ paddingBottom: keyboard ? '0.5rem' : 'max(0.5rem, env(safe-area-inset-bottom))' }}
     >
       {replyTo && <ReplyPreview replyTo={replyTo} self={self} peerName={peerName} onCancel={onCancelReply} />}
+      {effect && !recording && (
+        <div className="mb-2 flex">
+          <button
+            type="button"
+            onClick={onClearEffect}
+            aria-label={`Remove ${EFFECT_LABEL[effect].toLowerCase()} effect`}
+            className="flex h-8 items-center gap-1.5 rounded-full bg-chat-accent/20 pl-2.5 pr-2 text-xs text-chat-accent hover:bg-chat-accent/30"
+          >
+            <span aria-hidden="true">{EFFECT_ICON[effect]}</span>
+            {EFFECT_LABEL[effect]}
+            <XMarkIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
       {recording && <Recorder onSend={onSendRecording} onClose={() => setRecording(false)} />}
       <div className={recording ? 'hidden' : 'flex items-center gap-1.5'}>
         <input
@@ -59,7 +81,7 @@ export function Composer({
         <IconButton onClick={() => openPicker(fileRef.current)} label="Attach image">
           <PhotoIcon className="h-5 w-5" />
         </IconButton>
-        <GifButton onClick={onToggleGifs} active={gifsOpen} />
+        <ExtrasButton onClick={onToggleExtras} active={extrasOpen} />
         <input
           ref={inputRef}
           value={text}
@@ -131,7 +153,7 @@ function ReplyPreview({ replyTo, self, peerName, onCancel }) {
           Replying{label ? ` to ${label}` : ''}
         </p>
         <p className="truncate text-xs text-chat-muted">
-          {cleanText(replyTo.text) || (replyTo.attachments?.length ? mediaLabel(replyTo.attachments[0].kind) : '')}
+          {cleanText(replyTo.text) || (replyTo.attachments?.length ? mediaLabel(replyTo.attachments[0].kind) : replyTo.widget ? widgetLabel(replyTo.widget) : '')}
         </p>
       </div>
       <button

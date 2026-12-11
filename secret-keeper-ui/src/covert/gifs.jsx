@@ -25,32 +25,13 @@ const orderSets = (sets) => Object.keys(sets || {}).sort((a, b) => {
   return (ia < 0 ? ORDER.length : ia) - (ib < 0 ? ORDER.length : ib) || a.localeCompare(b)
 })
 
-// Composer trigger. Dim but always drawn, never hover-revealed: hover does not
-// fire on a phone, so a hover-only affordance would be invisible AND untappable
-// there - the same reasoning behind the always-visible reaction ⊕.
-//
-// Sized to the same 44px square as every other control in the composer row, so
-// the row's width is the sum of three fixed buttons plus whatever the text field
-// takes - which is what keeps it inside a 320px screen.
-export function GifButton({ onClick, active }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`grid h-11 w-11 shrink-0 place-items-center rounded-full text-[11px] font-bold tracking-wide ${
-        active ? 'bg-chat-raised text-chat-text' : 'bg-chat-surface text-chat-muted hover:bg-chat-raised hover:text-chat-text'
-      }`}
-      aria-label="Choose a gif"
-      aria-expanded={!!active}
-    >
-      GIF
-    </button>
-  )
-}
-
 // `onTab` reports the visible tab back to the caller: the admin files a fresh
 // upload under whichever shelf they were looking at.
-export function GifPicker({ sets, token, onPick, onClose, onTab }) {
+//
+// `embedded` is for use inside the extras sheet (extras.jsx), which supplies
+// the frame and the close control: the picker then draws just its shelf tabs
+// and the grid.
+export function GifPicker({ sets, token, onPick, onClose, onTab, embedded }) {
   const tabs = useMemo(() => orderSets(sets), [sets])
   const [tab, setTab] = useState(tabs[0] || 'general')
   const [limit, setLimit] = useState(PAGE)
@@ -68,7 +49,7 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
   const shown = gifs.slice(0, limit)
 
   return (
-    <div className="border-t border-chat-line bg-chat-panel">
+    <div className={embedded ? '' : 'border-t border-chat-line bg-chat-panel'}>
       <div className="flex items-center gap-1 px-3 pt-2">
         {tabs.map((name) => (
           <button
@@ -83,14 +64,16 @@ export function GifPicker({ sets, token, onPick, onClose, onTab }) {
           </button>
         ))}
         <span className="flex-1" />
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-full px-2 py-1 text-sm text-chat-muted hover:text-chat-text"
-          aria-label="Close gif picker"
-        >
-          ✕
-        </button>
+        {!embedded && (
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-full px-2 py-1 text-sm text-chat-muted hover:text-chat-text"
+            aria-label="Close gif picker"
+          >
+            ✕
+          </button>
+        )}
       </div>
 
       {/* Search's slot in the layout, held open but with no control in it. Tags
