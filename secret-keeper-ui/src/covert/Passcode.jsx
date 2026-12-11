@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { ArrowRightIcon } from '@heroicons/react/24/solid'
 
 /* global __BUILD__ */ // set by vite.config.js: commit and time of this build
-import { useBodyLock } from './viewport.js'
+import Overlay from './Overlay.jsx'
 
 // In-page passcode overlay. No URL change. Guest = code + nickname.
 // Admin toggle switches to the separate admin code (no nickname).
@@ -13,8 +13,6 @@ export default function Passcode({ onEnter, onClose }) {
   const [nickname, setNickname] = useState('')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
-  // The cover site must not scroll away underneath while a field is focused.
-  useBodyLock()
 
   const sending = useRef(false) // one request at a time, whichever path asked
   const touch = useRef(null) // where a finger went down on the button's strip
@@ -71,17 +69,7 @@ export default function Passcode({ onEnter, onClose }) {
   }
 
   return (
-    <div
-// A plain full-screen layer that never moves, with the card near the
-      // top on a phone. It used to be sized to the visible area and centred
-      // in it, so the card slid every time the keyboard changed height (it
-      // does between Name and Code) or closed - and iOS does not redraw the
-      // caret or keep a tap alive when the field under it slides: the caret
-      // sat over the button and the first tap on it was lost. Near the top,
-      // the card is clear of the keyboard without having to follow it.
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/70 pb-4 pt-[min(3vh,1.5rem)] backdrop-blur-sm sm:items-center sm:pt-4"
-      onClick={onClose}
-    >
+    <Overlay onClose={onClose}>
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={submit}
@@ -92,13 +80,18 @@ export default function Passcode({ onEnter, onClose }) {
           <button type="button" onClick={onClose} className="-m-2 grid h-11 w-11 place-items-center text-chat-muted hover:text-chat-text">✕</button>
         </div>
 
+        {/* No native caret in these two fields (caret-transparent): on an
+            iPhone it has been drawn a row below the field it belongs to. The
+            ring says which field has the focus instead. Overlay.jsx is the
+            actual fix; this is so a stray caret cannot come back with the
+            next iOS release. */}
         {!admin && (
           <input
             autoFocus
             value={nickname}
             onChange={(e) => setNickname(e.target.value)}
             placeholder="Name"
-            className="mb-2 w-full rounded-lg bg-chat-surface px-4 py-2.5 outline-none placeholder-chat-muted focus:bg-chat-raised"
+            className="mb-2 w-full rounded-lg bg-chat-surface px-4 py-2.5 caret-transparent outline-none ring-chat-accent placeholder-chat-muted focus:bg-chat-raised focus:ring-2"
           />
         )}
         <input
@@ -107,7 +100,7 @@ export default function Passcode({ onEnter, onClose }) {
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="Code"
-          className="mb-2 w-full rounded-lg bg-chat-surface px-4 py-2.5 outline-none placeholder-chat-muted focus:bg-chat-raised"
+          className="mb-2 w-full rounded-lg bg-chat-surface px-4 py-2.5 caret-transparent outline-none ring-chat-accent placeholder-chat-muted focus:bg-chat-raised focus:ring-2"
         />
 
         {err && <p className="mb-3 text-sm text-red-400">{err}</p>}
@@ -139,6 +132,6 @@ export default function Passcode({ onEnter, onClose }) {
           </div>
         </div>
       </form>
-    </div>
+    </Overlay>
   )
 }
