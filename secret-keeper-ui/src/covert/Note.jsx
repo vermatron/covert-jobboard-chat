@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useBodyLock } from './viewport.js'
+import Overlay from './Overlay.jsx'
 
 // A one-way box: type, give the code, send. It opens from the cover site (three
 // taps on the footer's brand name) and is for the moment when opening the chat
@@ -23,7 +23,6 @@ export default function Note({ onClose }) {
   const [code, setCode] = useState('')
   const [err, setErr] = useState(false)
   const [busy, setBusy] = useState(false)
-  useBodyLock()
 
   async function submit(e) {
     e.preventDefault()
@@ -45,17 +44,7 @@ export default function Note({ onClose }) {
   }
 
   return (
-    <div
-// A plain full-screen layer that never moves, with the card near the
-      // top on a phone. It used to be sized to the visible area and centred
-      // in it, so the card slid every time the keyboard changed height (it
-      // does between Name and Code) or closed - and iOS does not redraw the
-      // caret or keep a tap alive when the field under it slides: the caret
-      // sat over the button and the first tap on it was lost. Near the top,
-      // the card is clear of the keyboard without having to follow it.
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto overscroll-contain bg-black/70 pb-4 pt-[min(6vh,3rem)] backdrop-blur-sm sm:items-center sm:pt-4"
-      onClick={onClose}
-    >
+    <Overlay onClose={onClose}>
       <form
         onClick={(e) => e.stopPropagation()}
         onSubmit={submit}
@@ -80,7 +69,7 @@ export default function Note({ onClose }) {
             value={code}
             onChange={(e) => setCode(e.target.value)}
             placeholder="Code"
-            className={`min-w-0 flex-1 rounded-lg bg-chat-surface px-4 py-3 outline-none placeholder-chat-muted focus:bg-chat-raised ${
+            className={`min-w-0 flex-1 rounded-lg bg-chat-surface px-4 py-3 caret-transparent outline-none placeholder-chat-muted focus:bg-chat-raised ${
               err ? 'ring-1 ring-red-400' : ''
             }`}
           />
@@ -102,6 +91,6 @@ export default function Note({ onClose }) {
           {admin ? '●' : '·'}
         </button>
       </form>
-    </div>
+    </Overlay>
   )
 }
