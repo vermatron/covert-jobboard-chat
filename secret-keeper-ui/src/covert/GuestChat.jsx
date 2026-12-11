@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { XMarkIcon } from '@heroicons/react/24/outline'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile } from './attachments.jsx'
-import { GifPicker } from './gifs.jsx'
+import { ExtrasSheet } from './extras.jsx'
+import { EffectLayer, useEffects } from './effects.jsx'
 import { MessageBubble } from './MessageBubble.jsx'
 import { Composer } from './Composer.jsx'
 import { useChatViewport } from './viewport.js'
@@ -44,7 +45,11 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
   // the extra picker tab.
   const [curatedActive, setCuratedActive] = useState(false)
   const [gifSets, setGifSets] = useState(null) // { general: [...], curated?: [...] }
-  const [showGifs, setShowGifs] = useState(false)
+  const [showExtras, setShowExtras] = useState(false) // the "+" sheet: gifs, effects, widgets
+  // The effect chosen for the message being typed. Rides the next text send and
+  // is then cleared; it is not remembered beyond that.
+  const [effect, setEffect] = useState(null)
+  const fx = useEffects()
   const [replyTo, setReplyTo] = useState(null) // message being answered, local until sent
   const fileRef = useRef(null)
   const inputRef = useRef(null)
@@ -63,13 +68,17 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
         return had ? { ...seg, messages: had.messages, hasMore: had.hasMore } : { ...seg, messages: [], hasMore: true }
       }))
       setSeenAt(ev.seenAt ?? 0)
+      fx.onHistory(ev, 'guest')
       if (ev.adminLastLoginAt) setAdminLastLoginAt(ev.adminLastLoginAt)
       // Rides the history payload rather than a message type of its own. Only
       // honour it when the key is actually present, so a payload that predates
       // it can never silently switch the curated tab off.
       if ('curatedActive' in ev) setCuratedActive(!!ev.curatedActive)
     }
-    else if (ev.type === 'message') onMessage(ev.message)
+    else if (ev.type === 'message') {
+      onMessage(ev.message)
+      fx.onLive(ev.message) // plays once, for the sender's echo as well
+    }
     else if (ev.type === 'older') {
       if (ev.sessionId === liveId.current) onOlder(ev)
       else {
@@ -95,7 +104,7 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
       setGifSets(sets)
     }
     else if (ev.type === 'archived') onLock() // admin archived: drop to cover site
-  }, [onLock, onHistory, onMessage, onOlder, onUpdate, thread.holdScroll])
+  }, [onLock, onHistory, onMessage, onOlder, onUpdate, thread.holdScroll, fx.onHistory, fx.onLive])
 
   // Divider before the first admin message newer than what the guest last saw.
   // Keyed off the live thread only: an unlocked conversation is old by
@@ -174,8 +183,9 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
     // Not sent: the connection is gone, and the socket hook is already taking
     // the chat down. Leave the box alone rather than clear words that went
     // nowhere.
-    if (!send({ type: 'send', text: text.trim(), replyToId: replyTo?.id })) return
+    if (!send({ type: 'send', text: text.trim(), replyToId: replyTo?.id, ...(effect && { effect }) })) return
     setText('')
+    setEffect(null)
     setReplyTo(null)
     // Keeps the keyboard up for the next message. The send button already
     // refuses to take focus; this covers the on-screen Enter key, which submits
@@ -207,10 +217,14 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', attachId })
   const react = (messageId, emoji) => send({ type: 'react', messageId, emoji })
+  // Widgets: create one, or act on one. The server answers with `message` or
+  // `update`; nothing is drawn from the tap itself.
+  const sendWidget = (widget) => send({ type: 'send', widget })
+  const actOnWidget = (messageId, action) => send({ type: 'widget', messageId, action })
 
-  function toggleGifs() {
-    const open = !showGifs
-    setShowGifs(open)
+  function toggleExtras() {
+    const open = !showExtras
+    setShowExtras(open)
     if (open) send({ type: 'gifs' }) // ask fresh; the server re-scopes every time
   }
 
@@ -219,7 +233,7 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
   function pickGif(gif) {
     send({ type: 'send', gifId: gif.gifId, replyToId: replyTo?.id })
     setReplyTo(null)
-    setShowGifs(false)
+    setShowExtras(false)
   }
 
   async function newSession() {
@@ -232,6 +246,8 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
     thread.reset()
     setPast([]) // the new socket brings its own set; no stale blocks in between
     setReplyTo(null)
+    setEffect(null)
+    fx.clear()
     setSession({ ...session, token: data.token, sessionId: data.sessionId })
   }
 
@@ -246,6 +262,7 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
         className="fixed inset-x-0 top-0 z-40 flex h-full flex-col overflow-hidden bg-chat-bg text-chat-text"
         style={viewportStyle}
       >
+        <EffectLayer effect={fx.current} onDone={fx.done} />
         <header className="flex items-center justify-between gap-2 border-b border-chat-line bg-chat-panel px-3 py-2.5">
           <div className="min-w-0">
             <p className="truncate font-semibold">{session.nickname}</p>
@@ -296,6 +313,7 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
                   // the server resolves the quote, then appends here.
                   onReply={startReply}
                   onJump={jumpTo}
+                  onReplayEffect={fx.replay}
                 />
               ))}
             </div>
@@ -323,18 +341,23 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
                 onJump={jumpTo}
                 onReact={react}
                 onDeleteAttachment={deleteAttachment}
+                onWidget={actOnWidget}
+                onReplayEffect={fx.replay}
               />
             </div>
           ))}
           <div ref={thread.endRef} />
         </div>
   
-        {showGifs && (
-          <GifPicker
-            sets={gifSets}
+        {showExtras && (
+          <ExtrasSheet
+            gifSets={gifSets}
             token={session.token}
-            onPick={pickGif}
-            onClose={() => setShowGifs(false)}
+            onPickGif={pickGif}
+            effect={effect}
+            onEffect={(e) => { setEffect(e); inputRef.current?.focus() }}
+            onWidget={sendWidget}
+            onClose={() => setShowExtras(false)}
           />
         )}
   
@@ -344,8 +367,10 @@ export default function GuestChat({ session, setSession, onLock, onDropped = onL
           onSubmit={submit}
           onPickFile={pickFile}
           onSendRecording={sendRecording}
-          onToggleGifs={toggleGifs}
-          gifsOpen={showGifs}
+          onToggleExtras={toggleExtras}
+          extrasOpen={showExtras}
+          effect={effect}
+          onClearEffect={() => setEffect(null)}
           placeholder="Message"
           replyTo={replyTo}
           self="guest"

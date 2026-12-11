@@ -1449,13 +1449,15 @@ test('lamps and the chat share nothing: flipping one lights no unread signal', a
 
     // And the lamp state is not reachable as a session.
     const a = await adminAuth(base)
-    const aws = await wsOpen(base, a.token)
-    const inbox = await new Promise((res) => {
-      aws.on('message', (raw) => { const m = JSON.parse(raw); if (m.type === 'inbox') res(m.sessions) })
-    })
+    // wsWatch, not wsOpen plus a listener: the inbox frame is sent the moment
+    // the socket connects and can arrive with the handshake, before a listener
+    // added afterwards exists - and then this test waited for ever.
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    const inbox = admin.last('inbox').sessions
     assert.equal(inbox.length, 1, 'only the real guest thread')
     assert.equal(inbox[0].nickname, SIGNAL_NICK)
-    aws.close()
+    admin.ws.close()
   })
 })
 
@@ -3205,4 +3207,728 @@ test('a quote and a history row say which kind of recording, and nothing new for
   assert.ok(!('mediaKind' in q1))
   const q2 = await s.replySnapshot([sess.sessionId], voice.id)
   assert.equal(q2.mediaKind, 'audio')
+})
+
+// --- thread fun: effects and widgets -----------------------------------------
+// A widget is a message whose body is a small shared thing (countdown,
+// question, tic-tac-toe). The part that must not leak is the question: neither
+// side's answer may leave the server toward the other until both are in, on
+// ANY outgoing path. So most of these run over real sockets and look at every
+// frame a side ever received, not just the one they expected.
+
+import { cleanWidget, maskFor, EFFECTS } from './store.js'
+import { QUESTIONS, questionOfTheDay } from './questions.js'
+
+const jstr = (v) => JSON.stringify(v)
+const everything = (side, from = 0) => jstr(side.seen.slice(from))
+const messagesOf = (side) => side.seen.filter((f) => f.type === 'message').map((f) => f.message)
+const FUTURE = () => Date.now() + 3 * 24 * HOUR
+
+// A guest and an admin who is looking at that guest's thread.
+async function pair(base, nickname) {
+  const g = await guestAuth(base, nickname)
+  const a = await adminAuth(base)
+  const guest = await wsWatch(base, g.token)
+  const admin = await wsWatch(base, a.token)
+  await settle()
+  admin.ws.send(jstr({ type: 'open', sessionId: g.sessionId }))
+  await settle()
+  return { g, a, guest, admin, sessionId: g.sessionId }
+}
+
+test('questions.js: a long list of short, plain questions, and the day rolls on the New York clock', () => {
+  assert.ok(QUESTIONS.length >= 60)
+  assert.equal(new Set(QUESTIONS).size, QUESTIONS.length, 'no repeats')
+  for (const q of QUESTIONS) {
+    assert.ok(q.length > 10 && q.length <= 200, q)
+    assert.ok(q.endsWith('?'), q)
+    assert.ok(!/secret|covert|job|keeper|toast/i.test(q), `must not name the product or cover: ${q}`)
+  }
+  const late = Date.UTC(2026, 11, 31, 4, 59) // 23:59 on Dec 31 in New York
+  const early = Date.UTC(2026, 11, 31, 5, 0) // midnight, Jan 1 in New York
+  assert.equal(questionOfTheDay(late).day, '2026-12-30')
+  assert.equal(questionOfTheDay(early).day, '2026-12-31')
+  assert.equal(questionOfTheDay(Date.UTC(2027, 0, 1, 5, 0)).day, '2027-01-01')
+  assert.deepEqual(questionOfTheDay(late), questionOfTheDay(late - 1000), 'same day, same question')
+  assert.notEqual(questionOfTheDay(late).q, questionOfTheDay(early).q, 'next day, next question')
+})
+
+test('effect: stored when it is confetti or hearts, dropped (message kept) for anything else', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('fx', 'Fx', 1000)
+  assert.deepEqual([...EFFECTS].sort(), ['confetti', 'hearts'])
+  const a = await s.append(sessionId, { from: 'guest', text: 'yay', effect: 'confetti' }, 1001)
+  const b = await s.append(sessionId, { from: 'guest', text: 'aww', effect: 'hearts' }, 1002)
+  const c = await s.append(sessionId, { from: 'guest', text: 'meh', effect: 'lasers' }, 1003)
+  const d = await s.append(sessionId, { from: 'guest', text: 'hm', effect: { toString: 'confetti' } }, 1004)
+  const e = await s.append(sessionId, { from: 'guest', text: 'plain' }, 1005)
+  assert.equal(a.effect, 'confetti')
+  assert.equal(b.effect, 'hearts')
+  for (const r of [c, d, e]) assert.ok(!('effect' in r), 'absent, not null')
+  const back = await s.getSession(sessionId)
+  assert.deepEqual(back.map((m) => m.effect), ['confetti', 'hearts', undefined, undefined, undefined])
+})
+
+test('effect over the socket: both sides get the message with it, from either side, and a bogus one is dropped', async () => {
+  await withServer(async (base) => {
+    const { guest, admin, sessionId } = await pair(base, 'fxsock')
+    guest.ws.send(jstr({ type: 'send', text: 'happy birthday', effect: 'confetti' }))
+    await settle()
+    for (const side of [guest, admin]) assert.equal(side.last('message').message.effect, 'confetti')
+    admin.ws.send(jstr({ type: 'send', sessionId, text: 'love', effect: 'hearts' }))
+    await settle()
+    for (const side of [guest, admin]) assert.equal(side.last('message').message.effect, 'hearts')
+    admin.ws.send(jstr({ type: 'send', sessionId, text: 'nope', effect: 'rain' }))
+    guest.ws.send(jstr({ type: 'send', text: 'nope too', effect: 7 }))
+    await settle()
+    const sent = messagesOf(admin).slice(-2)
+    assert.deepEqual(sent.map((m) => m.text).sort(), ['nope', 'nope too'], 'still sent')
+    for (const m of sent) assert.ok(!('effect' in m))
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('history carries seenAt for the admin too: the marker as it was before this open', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'seen-admin')
+    const a = await adminAuth(base)
+    const guest = await wsWatch(base, g.token)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+    const guestSeenAtConnect = guest.last('history').seenAt
+    assert.equal(typeof guestSeenAtConnect, 'number', 'the guest still gets it, as before')
+    assert.ok('adminLastLoginAt' in guest.last('history'))
+
+    admin.ws.send(jstr({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    const first = admin.last('history')
+    assert.equal(first.seenAt, 0, 'never opened before')
+    assert.equal(first.archived, false)
+    const t1 = Date.now()
+    admin.ws.send(jstr({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    const second = admin.last('history')
+    assert.ok(second.seenAt > 0 && second.seenAt <= t1, 'the previous open, not this one')
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('widget validation: every bad request writes nothing and sends nothing back', async () => {
+  await withServer(async (base) => {
+    const { guest, admin, sessionId } = await pair(base, 'badwidgets')
+    const now = Date.now()
+    const bad = [
+      'countdown', null, 7, [], [{ kind: 'ttt' }], {}, { kind: 'poll' }, { kind: 'constructor' }, { kind: ['ttt'] },
+      { kind: 'countdown' },
+      { kind: 'countdown', title: '', at: now + HOUR },
+      { kind: 'countdown', title: '   ', at: now + HOUR },
+      { kind: 'countdown', title: 'x'.repeat(81), at: now + HOUR },
+      { kind: 'countdown', title: 'x'.repeat(2_000_000), at: now + HOUR },
+      { kind: 'countdown', title: 42, at: now + HOUR },
+      { kind: 'countdown', title: 'Trip', at: now - 1000 },
+      { kind: 'countdown', title: 'Trip', at: 0 },
+      { kind: 'countdown', title: 'Trip', at: now + 6 * 365 * 24 * HOUR },
+      { kind: 'countdown', title: 'Trip', at: String(now + HOUR) },
+      { kind: 'countdown', title: 'Trip', at: null },
+      { kind: 'countdown', title: 'Trip', at: 1e400 },
+      { kind: 'question', q: '' },
+      { kind: 'question', q: '   ' },
+      { kind: 'question', q: 'x'.repeat(201) },
+      { kind: 'question', q: 'x'.repeat(2_000_000) },
+      { kind: 'question', q: 12 },
+      { kind: 'question', q: null },
+      { kind: 'question', q: { a: 1 } },
+    ]
+    for (const widget of bad) {
+      guest.ws.send(jstr({ type: 'send', widget }))
+      admin.ws.send(jstr({ type: 'send', sessionId, widget }))
+    }
+    await settle(); await settle()
+    assert.equal(messagesOf(guest).length, 0)
+    assert.equal(messagesOf(admin).length, 0)
+
+    // The edge that IS allowed, and a widget wins over the text beside it.
+    guest.ws.send(jstr({ type: 'send', text: 'ignored', gifId: 'nope', effect: 'confetti', widget: { kind: 'countdown', title: 'x'.repeat(80), at: now + HOUR } }))
+    admin.ws.send(jstr({ type: 'send', sessionId, widget: { kind: 'question', q: 'q'.repeat(200) } }))
+    await settle()
+    const [c, q] = messagesOf(admin)
+    assert.equal(c.widget.title.length, 80)
+    assert.equal(c.text, '')
+    assert.deepEqual(c.attachments, [])
+    assert.ok(!('effect' in c), 'effect is ignored with a widget')
+    assert.equal(q.widget.q.length, 200)
+
+    // Still alive and answering after all of that.
+    admin.ws.send(jstr({ type: 'open', sessionId }))
+    await settle()
+    assert.equal(admin.last('history').messages.length, 2)
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('cleanWidget copies only the fields it knows', () => {
+  const now = 1_000_000
+  assert.deepEqual(cleanWidget({ kind: 'ttt', board: [1], x: 'admin', evil: true }, now), { kind: 'ttt' })
+  assert.deepEqual(
+    cleanWidget({ kind: 'countdown', title: '  Trip ', at: now + 5, answers: { admin: 'x' } }, now),
+    { kind: 'countdown', title: 'Trip', at: now + 5 })
+  assert.deepEqual(cleanWidget({ kind: 'question', q: ' Why? ', answers: { admin: 'x' }, day: 'zzz' }, now),
+    { kind: 'question', q: 'Why?' })
+})
+
+test('countdown is delivered intact to both sides and again in history', async () => {
+  await withServer(async (base) => {
+    const { guest, admin, sessionId } = await pair(base, 'cd')
+    const at = FUTURE()
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'countdown', title: '  Our trip ', at } }))
+    await settle()
+    for (const side of [guest, admin]) {
+      const m = side.last('message').message
+      assert.deepEqual(m.widget, { kind: 'countdown', title: 'Our trip', at })
+      assert.equal(m.from, 'guest')
+      assert.equal(m.text, '')
+    }
+    // An action on a countdown is nothing.
+    const id = admin.last('message').message.id
+    const before = everything(admin).length
+    admin.ws.send(jstr({ type: 'widget', sessionId, messageId: id, action: { answer: 'x' } }))
+    admin.ws.send(jstr({ type: 'widget', sessionId, messageId: id, action: { cell: 1 } }))
+    await settle()
+    assert.equal(everything(admin).length, before)
+    admin.ws.send(jstr({ type: 'open', sessionId }))
+    await settle()
+    assert.deepEqual(admin.last('history').messages[0].widget, { kind: 'countdown', title: 'Our trip', at })
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('the daily question is the same for both sides, and a thread gets one per day', async () => {
+  await withServer(async (base) => {
+    const { guest, admin, sessionId } = await pair(base, 'daily')
+    const today = questionOfTheDay()
+    admin.ws.send(jstr({ type: 'send', sessionId, widget: { kind: 'question' } }))
+    await settle()
+    const [gm, am] = [guest.last('message').message, admin.last('message').message]
+    assert.equal(gm.widget.q, am.widget.q)
+    assert.equal(gm.widget.day, am.widget.day)
+    assert.equal(gm.widget.q, today.q)
+    assert.deepEqual(gm.widget.answered, { guest: false, admin: false })
+    assert.deepEqual(gm.widget.answers, {})
+
+    // A second ask the same day, from either side, appends nothing.
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'question' } }))
+    admin.ws.send(jstr({ type: 'send', sessionId, widget: { kind: 'question' } }))
+    await settle()
+    assert.equal(messagesOf(guest).length, 1)
+    // Custom questions are not limited, and carry no day.
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'question', q: ' What now? ' } }))
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'question', q: 'What now?' } }))
+    await settle()
+    const all = messagesOf(guest)
+    assert.equal(all.length, 3)
+    assert.equal(all[1].widget.q, 'What now?')
+    assert.ok(!('day' in all[1].widget))
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('daily question: two simultaneous asks write one; the next day is a new question', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('dq', 'Dq', 1000)
+  const t = Date.UTC(2026, 5, 10, 16)
+  const both = await Promise.all([
+    s.createWidget(sessionId, 'guest', { kind: 'question' }, t),
+    s.createWidget(sessionId, 'admin', { kind: 'question' }, t + 1),
+  ])
+  assert.equal(both.filter(Boolean).length, 1)
+  assert.equal((await s.getSession(sessionId)).length, 1)
+  const next = await s.createWidget(sessionId, 'admin', { kind: 'question' }, t + 24 * HOUR)
+  assert.ok(next, 'a new day allows a new one')
+  assert.notEqual(next.widget.q, both.find(Boolean).widget.q)
+  assert.equal(await s.createWidget('nope', 'guest', { kind: 'ttt' }, t), null, 'unknown thread')
+  assert.equal(await s.createWidget('__proto__', 'guest', { kind: 'ttt' }, t), null)
+})
+
+test('question answers never reach the other side until both have answered, on any path', async () => {
+  await withServer(async (base) => {
+    const { g, guest, admin, sessionId } = await pair(base, 'masking')
+    const GS = 'GUEST-SECRET-ANSWER'
+    const AS = 'ADMIN-SECRET-ANSWER'
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'question', q: 'What is your favourite?' } }))
+    await settle()
+    const qid = admin.last('message').message.id
+    const mark = { g: guest.seen.length, a: admin.seen.length }
+
+    // 1. The guest answers: update frames, each side its own view.
+    guest.ws.send(jstr({ type: 'widget', messageId: qid, action: { answer: `  ${GS}  ` } }))
+    await settle()
+    const gu = guest.last('update'), au = admin.last('update')
+    assert.equal(gu.message.id, qid)
+    assert.deepEqual(gu.message.widget.answers, { guest: GS }, 'trimmed, and mine is shown to me')
+    assert.deepEqual(gu.message.widget.answered, { guest: true, admin: false })
+    assert.deepEqual(au.message.widget.answers, {}, 'the admin gets the fact, not the words')
+    assert.deepEqual(au.message.widget.answered, { guest: true, admin: false })
+    assert.ok(!au.message.widget.revealed && !gu.message.widget.revealed)
+
+    // 2. Every other way the admin can be handed that message.
+    admin.ws.send(jstr({ type: 'open', sessionId }))
+    admin.ws.send(jstr({ type: 'older', sessionId }))
+    admin.ws.send(jstr({ type: 'send', sessionId, text: 'replying', replyToId: qid }))
+    admin.ws.send(jstr({ type: 'react', sessionId, messageId: qid, emoji: '👍' }))
+    admin.ws.send(jstr({ type: 'history-list', sessionId }))
+    admin.ws.send(jstr({ type: 'inbox' }))
+    await settle()
+    const reply = messagesOf(admin).find((m) => m.text === 'replying')
+    assert.equal(reply.replyTo.excerpt, 'Question', 'a quote says what it is, not what it holds')
+    assert.equal(admin.last('history').messages.find((m) => m.id === qid).widget.answers.guest, undefined)
+    assert.equal(admin.last('older').messages.find((m) => m.id === qid).widget.answers.guest, undefined)
+    assert.equal(admin.last('history-list').rows.at(-1).lastText.includes(GS), false)
+    assert.equal(everything(admin, mark.a).includes(GS), false, 'nowhere in anything the admin received')
+
+    // 3. The admin answers: the first reveal, to both, as one object each.
+    const markB = { g: guest.seen.length, a: admin.seen.length }
+    admin.ws.send(jstr({ type: 'widget', sessionId, messageId: qid, action: { answer: AS } }))
+    await settle()
+    for (const side of [guest, admin]) {
+      const w = side.last('update').message.widget
+      assert.deepEqual(w.answers, { guest: GS, admin: AS })
+      assert.equal(w.revealed, true)
+      assert.deepEqual(w.answered, { guest: true, admin: true })
+    }
+
+    // 4. Final: neither can change it, and nothing is sent for the attempt.
+    const markC = { g: guest.seen.length, a: admin.seen.length }
+    guest.ws.send(jstr({ type: 'widget', messageId: qid, action: { answer: 'changed my mind' } }))
+    admin.ws.send(jstr({ type: 'widget', sessionId, messageId: qid, action: { answer: 'me too' } }))
+    await settle()
+    assert.equal(guest.seen.length, markC.g)
+    assert.equal(admin.seen.length, markC.a)
+
+    // 5. Revealed on every read path afterwards, to both.
+    guest.ws.send(jstr({ type: 'older' }))
+    admin.ws.send(jstr({ type: 'older', sessionId }))
+    await settle()
+    for (const side of [guest, admin]) {
+      assert.deepEqual(side.last('older').messages.find((m) => m.id === qid).widget.answers, { guest: GS, admin: AS })
+    }
+    // ...and the reply quote still holds no words of the answer.
+    assert.ok(!jstr(messagesOf(guest).find((m) => m.text === 'replying').replyTo).includes(AS))
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('the guest side of a question is masked too: the admin answer stays off every guest path until she answers', async () => {
+  await withServer(async (base, dataDir) => {
+    const { g, guest, admin, sessionId } = await pair(base, 'masking2')
+    const GS = 'GUEST-SECRET-TWO'
+    const AS = 'ADMIN-SECRET-TWO'
+    admin.ws.send(jstr({ type: 'send', sessionId, widget: { kind: 'question', q: 'Tell me something' } }))
+    await settle()
+    const qid = guest.last('message').message.id
+    admin.ws.send(jstr({ type: 'widget', sessionId, messageId: qid, action: { answer: AS } }))
+    await settle()
+    assert.deepEqual(admin.last('update').message.widget.answers, { admin: AS })
+    assert.deepEqual(guest.last('update').message.widget.answers, {})
+    assert.deepEqual(guest.last('update').message.widget.answered, { guest: false, admin: true })
+
+    guest.ws.send(jstr({ type: 'older' }))
+    guest.ws.send(jstr({ type: 'send', text: 'hm', replyToId: qid }))
+    guest.ws.send(jstr({ type: 'react', messageId: qid, emoji: '❤️' }))
+    guest.ws.send(jstr({ type: 'locate', id: qid }))
+    await settle()
+    // A fresh connection gets a fresh history.
+    guest.ws.close()
+    const again = await wsWatch(base, g.token)
+    await settle()
+    assert.equal(guest.seen.some((f) => jstr(f).includes(AS)), false, 'not on the first socket')
+    assert.equal(everything(again).includes(AS), false, 'not in the history of a new one')
+    assert.deepEqual(again.last('history').messages.find((m) => m.id === qid).widget.answers, {})
+
+    // The guest answering makes both visible, to the live admin too.
+    again.ws.send(jstr({ type: 'widget', messageId: qid, action: { answer: GS } }))
+    await settle()
+    for (const side of [again, admin]) {
+      assert.deepEqual(side.last('update').message.widget.answers, { guest: GS, admin: AS })
+    }
+    // On disk the raw answers are what they are: events, not on the message row.
+    const rows = (await fs.readFile(path.join(dataDir, `${sessionId}.jsonl`), 'utf8')).trim().split('\n').map(JSON.parse)
+    assert.ok(rows.some((r) => r.type === 'widget-event' && r.action.answer === AS))
+    assert.ok(!jstr(rows.find((r) => r.id === qid)).includes(AS))
+    again.ws.close(); admin.ws.close()
+  })
+})
+
+test('a past thread handed back to the guest does not leak the admin answer through older', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, 'pastq')
+    const a = await adminAuth(base)
+    const admin = await wsWatch(base, a.token)
+    const gws = await wsWatch(base, g.token)
+    await settle()
+    admin.ws.send(jstr({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    admin.ws.send(jstr({ type: 'send', sessionId: g.sessionId, widget: { kind: 'question', q: 'Old one?' } }))
+    await settle()
+    const qid = admin.last('message').message.id
+    admin.ws.send(jstr({ type: 'widget', sessionId: g.sessionId, messageId: qid, action: { answer: 'PAST-ADMIN-SECRET' } }))
+    await settle()
+    gws.ws.close()
+    // A new session supersedes (archives) the old one; restoring shares it.
+    const fresh = await fetch(base + '/api/session/new', {
+      method: 'POST', headers: { authorization: `Bearer ${g.token}` },
+    }).then((r) => r.json())
+    admin.ws.send(jstr({ type: 'restore', sessionId: g.sessionId }))
+    await settle()
+    const guest = await wsWatch(base, fresh.token)
+    await settle()
+    assert.equal(guest.last('history').past.length, 1)
+    guest.ws.send(jstr({ type: 'older', sessionId: g.sessionId }))
+    await settle()
+    const seen = guest.last('older').messages.find((m) => m.id === qid)
+    assert.deepEqual(seen.widget.answered, { guest: false, admin: true })
+    assert.deepEqual(seen.widget.answers, {})
+    assert.equal(everything(guest).includes('PAST-ADMIN-SECRET'), false)
+    // Her answer in a thread that is not hers to write in goes nowhere.
+    guest.ws.send(jstr({ type: 'widget', sessionId: g.sessionId, messageId: qid, action: { answer: 'sneaky' } }))
+    await settle()
+    admin.ws.send(jstr({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    assert.deepEqual(admin.last('history').messages.find((m) => m.id === qid).widget.answered, { guest: false, admin: true })
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('maskFor is stingy by default: no role, or a made-up one, sees no answer before both are in', () => {
+  const raw = { id: 'm', widget: { kind: 'question', q: 'Q?', answers: { guest: 'g', admin: 'a' } } }
+  const half = { id: 'm', widget: { kind: 'question', q: 'Q?', answers: { guest: 'g' } } }
+  assert.deepEqual(maskFor(half).widget.answers, {})
+  assert.deepEqual(maskFor(half, 'nobody').widget.answers, {})
+  assert.deepEqual(maskFor(half, '__proto__').widget.answers, {})
+  assert.deepEqual(maskFor(half, 'guest').widget.answers, { guest: 'g' })
+  assert.deepEqual(maskFor(half, 'admin').widget.answers, {})
+  assert.deepEqual(maskFor(raw).widget.answers, { guest: 'g', admin: 'a' })
+  const other = { id: 'x', text: 'hi' }
+  assert.equal(maskFor(other, 'guest'), other, 'anything else passes through untouched')
+})
+
+test('tic-tac-toe: X is the sender and moves first, turns alternate, a taken cell and the wrong turn are ignored', async () => {
+  await withServer(async (base) => {
+    const { guest, admin, sessionId } = await pair(base, 'ttt1')
+    admin.ws.send(jstr({ type: 'send', sessionId, widget: { kind: 'ttt' } }))
+    await settle()
+    const id = guest.last('message').message.id
+    const w0 = guest.last('message').message.widget
+    assert.deepEqual(w0, { kind: 'ttt', board: Array(9).fill(null), x: 'admin', next: 'admin', winner: null, line: null })
+
+    const move = (side, cell, extra = {}) => side.ws.send(jstr({ type: 'widget', messageId: id, sessionId, action: { cell }, ...extra }))
+    const nUpdates = () => admin.seen.filter((f) => f.type === 'update').length
+    let n = nUpdates()
+    move(guest, 4) // not her turn: the admin is X
+    await settle()
+    assert.equal(nUpdates(), n, 'out of turn is ignored')
+
+    move(admin, 4)
+    await settle()
+    for (const side of [guest, admin]) {
+      const w = side.last('update').message.widget
+      assert.equal(w.board[4], 'admin')
+      assert.equal(w.next, 'guest')
+    }
+    n = nUpdates()
+    move(admin, 0) // twice in a row
+    move(guest, 4) // occupied
+    await settle()
+    assert.equal(nUpdates(), n)
+    move(guest, 0)
+    await settle()
+    assert.equal(admin.last('update').message.widget.board[0], 'guest')
+    assert.equal(admin.last('update').message.widget.next, 'admin')
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('tic-tac-toe: a winning line ends the game, and nothing moves after the end', async () => {
+  await withServer(async (base) => {
+    const { guest, admin, sessionId } = await pair(base, 'ttt2')
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'ttt' } }))
+    await settle()
+    const id = admin.last('message').message.id
+    const play = async (side, cell) => {
+      side.ws.send(jstr({ type: 'widget', messageId: id, sessionId, action: { cell } }))
+      await settle()
+    }
+    // Guest is X: 0 1 2 across the top.
+    await play(guest, 0); await play(admin, 3); await play(guest, 1); await play(admin, 4)
+    assert.equal(guest.last('update').message.widget.winner, null)
+    await play(guest, 2)
+    for (const side of [guest, admin]) {
+      const w = side.last('update').message.widget
+      assert.equal(w.winner, 'guest')
+      assert.deepEqual(w.line, [0, 1, 2])
+      assert.equal(w.next, null)
+    }
+    const n = admin.seen.length
+    await play(admin, 5); await play(guest, 6); await play(admin, 8)
+    assert.equal(admin.seen.length, n, 'no moves after the end')
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('tic-tac-toe: a full board with no line is a draw', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('draw', 'Draw', 1000)
+  const msg = await s.createWidget(sessionId, 'guest', { kind: 'ttt' }, 1001)
+  // X O X / X O O / O X X, played in turn from the guest (X).
+  const order = [[0, 'guest'], [1, 'admin'], [2, 'guest'], [4, 'admin'], [3, 'guest'], [5, 'admin'], [7, 'guest'], [6, 'admin'], [8, 'guest']]
+  let t = 2000
+  for (const [cell, who] of order) {
+    assert.equal(await s.widgetAction(sessionId, msg.id, who, { cell }, t++), true, `cell ${cell}`)
+  }
+  const w = (await s.getMessage(sessionId, msg.id)).widget
+  assert.equal(w.winner, 'draw')
+  assert.equal(w.next, null)
+  assert.equal(w.line, null)
+  assert.equal(await s.widgetAction(sessionId, msg.id, 'admin', { cell: 0 }, t++), false)
+})
+
+test('tic-tac-toe: concurrent moves from both sides cannot both land', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('race', 'Race', 1000)
+  const msg = await s.createWidget(sessionId, 'guest', { kind: 'ttt' }, 1001)
+  const r = await Promise.all([
+    s.widgetAction(sessionId, msg.id, 'guest', { cell: 0 }, 2000),
+    s.widgetAction(sessionId, msg.id, 'guest', { cell: 1 }, 2001),
+    s.widgetAction(sessionId, msg.id, 'admin', { cell: 0 }, 2002),
+    s.widgetAction(sessionId, msg.id, 'admin', { cell: 2 }, 2003),
+  ])
+  assert.deepEqual(r, [true, false, false, true])
+  const w = (await s.getMessage(sessionId, msg.id)).widget
+  assert.deepEqual(w.board.filter(Boolean), ['guest', 'admin'])
+})
+
+test('widget actions that are the wrong shape are ignored and the server keeps going', async () => {
+  await withServer(async (base) => {
+    const { guest, admin, sessionId } = await pair(base, 'shapes')
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'ttt' } }))
+    await settle()
+    const id = admin.last('message').message.id
+    const n = admin.seen.length
+    const actions = [null, undefined, 'x', 4, [], {}, { cell: '4' }, { cell: 9 }, { cell: -1 }, { cell: 1.5 },
+      { cell: null }, { cell: [4] }, { cell: { a: 1 } }, { cell: 1e400 }, { answer: 'hi' }, { answer: 'x'.repeat(5_000_000) }]
+    for (const action of actions) {
+      guest.ws.send(jstr({ type: 'widget', messageId: id, action }))
+      admin.ws.send(jstr({ type: 'widget', sessionId, messageId: id, action }))
+    }
+    for (const messageId of [undefined, null, 5, {}, [], 'nope', '__proto__']) {
+      guest.ws.send(jstr({ type: 'widget', messageId, action: { cell: 0 } }))
+    }
+    // A non-widget message, and a widget with no frame fields at all.
+    guest.ws.send(jstr({ type: 'send', text: 'plain' }))
+    await settle()
+    const plain = admin.last('message').message.id
+    guest.ws.send(jstr({ type: 'widget', messageId: plain, action: { cell: 0 } }))
+    guest.ws.send(jstr({ type: 'widget' }))
+    admin.ws.send(jstr({ type: 'widget' }))
+    admin.ws.send(jstr({ type: 'widget', sessionId: {}, messageId: id, action: { cell: 0 } }))
+    admin.ws.send(jstr({ type: 'widget', sessionId: '__proto__', messageId: id, action: { cell: 0 } }))
+    for (const ws of [guest.ws, admin.ws]) for (const raw of ['null', '[]', '7', '"x"', 'not json', '{"type":']) ws.send(raw)
+    await settle()
+    assert.equal(admin.seen.slice(n).filter((f) => f.type === 'update').length, 0)
+    // Alive, and the game still plays.
+    guest.ws.send(jstr({ type: 'widget', messageId: id, action: { cell: 4 } }))
+    await settle()
+    assert.equal(admin.last('update').message.widget.board[4], 'guest')
+    assert.equal(admin.last('update').message.widget.next, 'admin')
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('a guest cannot touch another thread by passing a sessionId, for a widget or for an action', async () => {
+  await withServer(async (base) => {
+    const zoe = await pair(base, 'zoe')
+    const sam = await guestAuth(base, 'sam2')
+    const samWs = await wsWatch(base, sam.token)
+    await settle()
+    zoe.guest.ws.send(jstr({ type: 'send', widget: { kind: 'ttt' } }))
+    zoe.guest.ws.send(jstr({ type: 'send', widget: { kind: 'question', q: 'Zoe only?' } }))
+    await settle()
+    const [ttt, q] = messagesOf(zoe.admin)
+
+    // Sam acts on zoe's messages, naming zoe's thread.
+    samWs.ws.send(jstr({ type: 'widget', sessionId: zoe.sessionId, messageId: ttt.id, action: { cell: 0 } }))
+    samWs.ws.send(jstr({ type: 'widget', sessionId: zoe.sessionId, messageId: q.id, action: { answer: 'intruder' } }))
+    // ...and creates a widget "in" her thread.
+    samWs.ws.send(jstr({ type: 'send', sessionId: zoe.sessionId, widget: { kind: 'countdown', title: 'Hi', at: FUTURE() } }))
+    await settle()
+    zoe.admin.ws.send(jstr({ type: 'open', sessionId: zoe.sessionId }))
+    await settle()
+    const hist = zoe.admin.last('history').messages
+    assert.equal(hist.length, 2, 'nothing was added to her thread')
+    assert.deepEqual(hist[0].widget.board, Array(9).fill(null))
+    assert.deepEqual(hist[1].widget.answered, { guest: false, admin: false })
+    assert.equal(zoe.guest.seen.filter((f) => f.type === 'update').length, 0)
+    // The countdown went to sam's own thread, since that is the one his token names.
+    assert.equal(samWs.last('message').message.sessionId, sam.sessionId)
+    zoe.guest.ws.close(); zoe.admin.ws.close(); samWs.ws.close()
+  })
+})
+
+test('a widget action lights the unread signal like a message does, and an ignored one does not', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    let guest = await wsWatch(base, g.token)
+    let admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(jstr({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'ttt' } }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false }, 'both are in the thread')
+    const id = guest.last('message').message.id
+
+    // Admin leaves the thread; the guest's move is "your move" for them.
+    admin.ws.close()
+    await settle()
+    guest.ws.send(jstr({ type: 'widget', messageId: id, action: { cell: 0 } }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: true })
+
+    // Admin looks: cleared. Guest goes away, admin moves: the search icon.
+    admin = await wsWatch(base, a.token)
+    await settle()
+    admin.ws.send(jstr({ type: 'open', sessionId: g.sessionId }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+    guest.ws.close()
+    await settle()
+    admin.ws.send(jstr({ type: 'widget', sessionId: g.sessionId, messageId: id, action: { cell: 4 } }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: true, briefcase: false })
+
+    // She comes back and sees it. A move out of turn then changes nothing.
+    guest = await wsWatch(base, g.token)
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+    guest.ws.close()
+    await settle()
+    admin.ws.send(jstr({ type: 'widget', sessionId: g.sessionId, messageId: id, action: { cell: 8 } }))
+    await settle()
+    assert.deepEqual(await signals(base), { search: false, briefcase: false }, 'ignored actions are not activity')
+    admin.ws.close()
+  })
+})
+
+test('an archived thread refuses a widget and an action, and writes nothing', async () => {
+  await withServer(async (base, dataDir) => {
+    const { guest, admin, sessionId } = await pair(base, 'arch')
+    guest.ws.send(jstr({ type: 'send', widget: { kind: 'ttt' } }))
+    await settle()
+    const id = admin.last('message').message.id
+    const file = path.join(dataDir, `${sessionId}.jsonl`)
+    const before = await fs.readFile(file, 'utf8')
+    admin.ws.send(jstr({ type: 'archive', sessionId }))
+    await settle()
+    admin.ws.send(jstr({ type: 'send', sessionId, widget: { kind: 'countdown', title: 'No', at: FUTURE() } }))
+    admin.ws.send(jstr({ type: 'widget', sessionId, messageId: id, action: { cell: 0 } }))
+    // The guest's socket was closed by the archive; a guest holding an older one
+    // is covered by the store itself.
+    await settle()
+    assert.equal(await fs.readFile(file, 'utf8'), before)
+    const s = await new FileStore(dataDir).init()
+    assert.equal(await s.createWidget(sessionId, 'guest', { kind: 'ttt' }, Date.now()), null)
+    assert.equal(await s.widgetAction(sessionId, id, 'guest', { cell: 0 }, Date.now()), false)
+    assert.equal(await fs.readFile(file, 'utf8'), before)
+  })
+})
+
+test('malformed widget-event rows on disk are skipped, never thrown on, and a good one after them still counts', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('junk', 'Junk', 1000)
+  const q = await s.createWidget(sessionId, 'guest', { kind: 'question', q: 'Q?' }, 1001)
+  const game = await s.createWidget(sessionId, 'guest', { kind: 'ttt' }, 1002)
+  const file = path.join(dataDir(s), `${sessionId}.jsonl`)
+  const junk = [
+    '{"type":"widget-event"}',
+    '{"type":"widget-event","messageId":5,"actor":"guest","action":{"cell":0}}',
+    `{"type":"widget-event","messageId":"${game.id}","actor":"stranger","action":{"cell":0}}`,
+    `{"type":"widget-event","messageId":"${game.id}","actor":"guest","action":null}`,
+    `{"type":"widget-event","messageId":"${game.id}","actor":"guest","action":"4"}`,
+    `{"type":"widget-event","messageId":"${game.id}","actor":"guest","action":{"cell":"4"}}`,
+    `{"type":"widget-event","messageId":"${game.id}","actor":"guest","action":{"cell":99}}`,
+    `{"type":"widget-event","messageId":"${game.id}","actor":"admin","action":{"cell":4}}`, // not admin's turn
+    `{"type":"widget-event","messageId":"${q.id}","actor":"guest","action":{"answer":""}}`,
+    `{"type":"widget-event","messageId":"${q.id}","actor":"guest","action":{"answer":${JSON.stringify('x'.repeat(501))}}}`,
+    `{"type":"widget-event","messageId":"${q.id}","actor":"guest","action":{"answer":["a"]}}`,
+    '{"type":"widget-event","messageId":"ghost","actor":"guest","action":{"answer":"hi"}}',
+    '{"type":"widget-event","messageId":"__proto__","actor":"guest","action":{"answer":"hi"}}',
+    'null', '7', '[]', '"widget-event"', '{"type":"widget-event"',
+    // Message rows that carry something we cannot read as a widget.
+    '{"id":"w1","sessionId":"x","from":"guest","text":"","attachments":[],"ts":5,"widget":"junk"}',
+    '{"id":"w2","sessionId":"x","from":"guest","text":"","attachments":[],"ts":6,"widget":{"kind":"poll"}}',
+    '{"id":"w3","sessionId":"x","from":"nobody","text":"","attachments":[],"ts":7,"widget":{"kind":"ttt"}}',
+    '{"id":"w4","sessionId":"x","from":"guest","text":"","attachments":[],"ts":8,"widget":{"kind":"countdown","title":5}}',
+  ]
+  await fs.appendFile(file, junk.join('\n') + '\n')
+  const before = await s.getSession(sessionId)
+  assert.equal(before.length, 6)
+  assert.deepEqual(before[0].widget.answers, {})
+  assert.equal(before[1].widget.board.filter(Boolean).length, 0)
+  for (const m of before.slice(2)) assert.ok(!('widget' in m), `unreadable widget dropped: ${m.id}`)
+  // A good action after the junk still applies.
+  assert.equal(await s.widgetAction(sessionId, game.id, 'guest', { cell: 4 }, 3000), true)
+  assert.equal((await s.getMessage(sessionId, game.id)).widget.board[4], 'guest')
+})
+const dataDir = (s) => s.dir
+
+test('old threads without effects or widgets read exactly as before', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('old', 'Old', 1000)
+  const a = await s.append(sessionId, { from: 'guest', text: 'one' }, 1001)
+  const b = await s.append(sessionId, { from: 'admin', text: 'two', attachments: [], replyTo: null }, 1002)
+  await s.reactToMessage(sessionId, a.id, 'admin', '👍', 1003)
+  const msgs = await s.getSession(sessionId)
+  assert.deepEqual(msgs[0], { ...a, reactions: { admin: '👍' } })
+  assert.deepEqual(msgs[1], b)
+  for (const m of msgs) assert.ok(!('widget' in m) && !('effect' in m))
+  assert.deepEqual(Object.keys(b).sort(), ['attachments', 'from', 'id', 'replyTo', 'sessionId', 'text', 'ts'])
+  assert.deepEqual(await s.getSession(sessionId, 'guest'), msgs, 'a role changes nothing for plain messages')
+  const win = await s.getWindow(sessionId, { seenAt: 0 })
+  assert.deepEqual(win.messages, msgs)
+  assert.equal((await s.sessionSummary(sessionId)).lastText, 'two')
+  assert.equal((await s.replySnapshot([sessionId], a.id)).excerpt, 'one')
+})
+
+test('a quote and an inbox row label a widget by what it is, and carry none of its contents', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('lab', 'Lab', 1000)
+  const cd = await s.createWidget(sessionId, 'guest', { kind: 'countdown', title: 'Secret Trip', at: 100_000 }, 1001)
+  const q = await s.createWidget(sessionId, 'guest', { kind: 'question', q: 'Why?' }, 1002)
+  await s.widgetAction(sessionId, q.id, 'guest', { answer: 'LABEL-LEAK' }, 1003)
+  const g = await s.createWidget(sessionId, 'guest', { kind: 'ttt' }, 1004)
+  for (const [m, label] of [[cd, 'Countdown'], [q, 'Question'], [g, 'Game']]) {
+    const snap = await s.replySnapshot([sessionId], m.id)
+    assert.equal(snap.excerpt, label)
+    assert.equal(snap.media, false)
+    assert.ok(!jstr(snap).includes('Secret Trip') && !jstr(snap).includes('LABEL-LEAK'))
+  }
+  assert.equal((await s.sessionSummary(sessionId)).lastText, 'Game')
+  await s.createWidget(sessionId, 'admin', { kind: 'question', q: 'Again?' }, 1005)
+  assert.equal((await s.sessionSummary(sessionId)).lastText, 'Question')
+  // The summary counts a widget as a message, and an action is not one.
+  assert.equal((await s.sessionSummary(sessionId)).count, 4)
+})
+
+test('a widget action counts as activity from its side, and an ignored one moves no clock', async () => {
+  const s = await tmpStore()
+  const { sessionId } = await s.createSession('clk', 'Clk', 1000)
+  const g = await s.createWidget(sessionId, 'admin', { kind: 'ttt' }, 2000)
+  assert.equal(s.getMeta(sessionId).lastAdminMsgAt, 2000)
+  assert.equal(await s.widgetAction(sessionId, g.id, 'guest', { cell: 0 }, 3000), false) // admin is X
+  assert.equal(s.getMeta(sessionId).lastActivityAt, 2000)
+  assert.equal(await s.widgetAction(sessionId, g.id, 'admin', { cell: 0 }, 4000), true)
+  assert.equal(s.getMeta(sessionId).lastAdminMsgAt, 4000)
+  assert.equal(await s.widgetAction(sessionId, g.id, 'guest', { cell: 1 }, 5000), true)
+  assert.equal(s.getMeta(sessionId).lastGuestMsgAt, 5000)
+  assert.equal(s.getMeta(sessionId).lastActivityAt, 5000)
 })

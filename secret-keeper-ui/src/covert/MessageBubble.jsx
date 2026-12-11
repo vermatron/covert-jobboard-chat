@@ -8,6 +8,8 @@ import { cleanText, cleanUrl } from './links.js'
 import { fmt } from './time.js'
 import { useTripleTap } from './tripleTap.js'
 import { mediaLabel } from './media.jsx'
+import { WidgetBody } from './widgets.jsx'
+import { EffectMark } from './effects.jsx'
 
 // Must be one of the six in reactions.jsx / server/store.js (REACTIONS), or the
 // server drops it. It is drawn as the card-suit heart; see Emoji in reactions.jsx.
@@ -25,7 +27,7 @@ const HEART = '❤️'
 // rather than an invented one.
 export function MessageBubble({
   m, self, token, peerName, highlighted,
-  onReply, onJump, onReact, onDeleteAttachment,
+  onReply, onJump, onReact, onDeleteAttachment, onWidget, onReplayEffect,
 }) {
   const own = m.from === self
 
@@ -70,7 +72,11 @@ export function MessageBubble({
         onClick={canHeart ? onTap : undefined}
         // touch-manipulation: without it a phone reads the double tap as
         // "zoom the page" before the second click ever reaches us.
-        className={`group relative max-w-[78%] touch-manipulation px-3 py-2 text-[15px] leading-snug transition-shadow ${
+        className={`group relative touch-manipulation px-3 py-2 ${
+          // A widget needs a stable width of its own: a board or a form sized
+          // to its content would jump as the answers and status change.
+          m.widget ? 'w-[min(88%,19rem)]' : 'max-w-[78%]'
+        } text-[15px] leading-snug transition-shadow ${
           own
             ? 'rounded-2xl rounded-br-md bg-chat-mine'
             : 'rounded-2xl rounded-bl-md bg-chat-surface'
@@ -99,6 +105,25 @@ export function MessageBubble({
           />
         )}
         {m.text && <MessageText text={m.text} own={own} />}
+        {/* A record with nothing in it: a shared thing this version cannot
+            read (the server drops what it cannot fold). Say so rather than
+            draw an empty bubble. */}
+        {!m.text && !m.widget && !m.attachments?.length && (
+          <p className="text-xs italic opacity-70">Unsupported item</p>
+        )}
+        {/* All controls, so a quick second tap on a cell or a field is theirs
+            and never a like. `onWidget` is absent where the thread is
+            read-only (archived, or a past conversation). */}
+        {m.widget && (
+          <div data-no-heart>
+            <WidgetBody
+              m={m}
+              self={self}
+              peerName={peerName}
+              onAct={onWidget && ((id, action) => onWidget(id, action))}
+            />
+          </div>
+        )}
         {/* Tap-to-play only: nothing loads from Instagram until asked. */}
         {m.text && <Reels messageId={m.id} text={m.text} />}
         <div data-no-heart>
@@ -109,6 +134,7 @@ export function MessageBubble({
           {/* Sent by a double tap on the cover site, where nobody signs in: the
               server stamps it, and the bubble says so, because this is the one
               kind of message whose sender was never proved. */}
+          <EffectMark kind={m.effect} onReplay={onReplayEffect} />
           {m.via === 'cover' && <span className="text-[10px] italic text-white/55">from the front page</span>}
           <ReactionBar
             reactions={m.reactions}
@@ -160,7 +186,7 @@ function Quote({ quote, label, own, onJump }) {
           </span>
         )}
         <span className="block truncate text-xs text-white/65">
-          {cleanText(quote.excerpt) || (quote.media ? mediaLabel(quote.mediaKind) : '…')}
+          {cleanText(quote.excerpt) || quote.label || (quote.media ? mediaLabel(quote.mediaKind) : '…')}
         </span>
       </span>
     </button>

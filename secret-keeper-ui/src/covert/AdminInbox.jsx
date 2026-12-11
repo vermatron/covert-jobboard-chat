@@ -2,7 +2,8 @@ import { useCallback, useRef, useState } from 'react'
 import { Bars3Icon } from '@heroicons/react/24/outline'
 import { useChatSocket } from './useChatSocket'
 import { uploadFile } from './attachments.jsx'
-import { GifPicker } from './gifs.jsx'
+import { ExtrasSheet } from './extras.jsx'
+import { EffectLayer, useEffects } from './effects.jsx'
 import { MessageBubble } from './MessageBubble.jsx'
 import { Composer } from './Composer.jsx'
 import { SessionHistory } from './SessionHistory.jsx'
@@ -24,7 +25,9 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
   const inputRef = useRef(null)
   const [showList, setShowList] = useState(true) // mobile: sidebar slide-over
   const [gifSets, setGifSets] = useState(null) // admin always gets both sets
-  const [showGifs, setShowGifs] = useState(false)
+  const [showExtras, setShowExtras] = useState(false) // the "+" sheet: gifs, effects, widgets
+  const [effect, setEffect] = useState(null) // rides the next text send, then cleared
+  const fx = useEffects()
   const [gifTab, setGifTab] = useState('general') // which shelf an upload files under
   const [replyTo, setReplyTo] = useState(null) // message being answered, local until sent
   const [showHistory, setShowHistory] = useState(false) // this person's past threads
@@ -51,12 +54,21 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
         setOpenId(ev.sessionId); openIdRef.current = ev.sessionId
         onHistory(ev)
         setOpenArchived(!!ev.archived)
+        // Not in an archived thread: it is read-only, and its seen marker
+        // no longer moves, so its last effect would play on every visit.
+        if (!ev.archived) fx.onHistory(ev, 'admin')
       } else if (ev.sessionId === openIdRef.current) {
         onHistory(ev)
         setOpenArchived(!!ev.archived)
+        // seenAt is the admin's marker for this thread as it was before this
+        // open, so only what arrived since they last looked can play.
+        // Not in an archived thread: it is read-only, and its seen marker
+        // no longer moves, so its last effect would play on every visit.
+        if (!ev.archived) fx.onHistory(ev, 'admin')
       }
     } else if (ev.type === 'message' && ev.message.sessionId === openIdRef.current) {
       onMessage(ev.message)
+      fx.onLive(ev.message)
     // Pages and in-place updates for a thread the admin has since left are
     // stale by the time they land, so they are dropped rather than mixed in.
     } else if (ev.type === 'older' && ev.sessionId === openIdRef.current) {
@@ -64,7 +76,7 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
     } else if (ev.type === 'update' && ev.sessionId === openIdRef.current) {
       onUpdate(ev)
     }
-  }, [onHistory, onMessage, onOlder, onUpdate])
+  }, [onHistory, onMessage, onOlder, onUpdate, fx.onHistory, fx.onLive])
 
   const { send } = useChatSocket(session.token, onEvent, onDropped)
 
@@ -79,6 +91,8 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
     // is what keeps a quote from crossing threads on the client side; the server
     // scopes the lookup anyway, so a stale id would only be silently ignored.
     setReplyTo(null)
+    setEffect(null)
+    fx.clear() // an effect belongs to the thread it played in
     setShowList(false) // collapse the list on mobile so the thread gets the screen
     send({ type: 'open', sessionId: id })
   }
@@ -119,6 +133,8 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
     setOpenId(null); openIdRef.current = null
     reset()
     setReplyTo(null)
+    setEffect(null)
+    fx.clear()
     setOpenArchived(false)
   }
 
@@ -143,8 +159,9 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
     if (!text.trim() || !openId) return
     // Only the id travels; the server builds the quote from its own record.
     // Not sent: the connection is gone and the chat is closing (useChatSocket).
-    if (!send({ type: 'send', sessionId: openId, text: text.trim(), replyToId: replyTo?.id })) return
+    if (!send({ type: 'send', sessionId: openId, text: text.trim(), replyToId: replyTo?.id, ...(effect && { effect }) })) return
     setText('')
+    setEffect(null)
     setReplyTo(null)
     inputRef.current?.focus() // keeps the keyboard up, same reason as the guest side
   }
@@ -173,17 +190,20 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
     return true
   }
 
-  function toggleGifs() {
-    const open = !showGifs
-    setShowGifs(open)
+  function toggleExtras() {
+    const open = !showExtras
+    setShowExtras(open)
     if (open) send({ type: 'gifs' })
   }
 
   function pickGif(gif) {
     send({ type: 'send', sessionId: openId, gifId: gif.gifId, replyToId: replyTo?.id })
     setReplyTo(null)
-    setShowGifs(false)
+    setShowExtras(false)
   }
+
+  const sendWidget = (widget) => !!openId && send({ type: 'send', sessionId: openId, widget })
+  const actOnWidget = (messageId, action) => send({ type: 'widget', sessionId: openId, messageId, action })
 
   const deleteAttachment = (attachId) => send({ type: 'archive-attachment', sessionId: openId, attachId })
   const react = (messageId, emoji) => send({ type: 'react', sessionId: openId, messageId, emoji })
@@ -222,6 +242,7 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
         className="fixed inset-x-0 top-0 z-40 flex h-full overflow-hidden bg-chat-bg text-chat-text"
         style={viewportStyle}
       >
+        <EffectLayer effect={fx.current} onDone={fx.done} />
         {/* Backdrop behind the slide-over list on mobile. Absolute, not fixed, so
             it covers the overlay rather than the layout viewport - with the
             keyboard up those two are different heights. */}
@@ -358,6 +379,10 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
                     onJump={jumpTo}
                     onReact={openArchived ? undefined : react}
                     onDeleteAttachment={openArchived ? undefined : deleteAttachment}
+                    // No handler, no controls: an archived thread's boards and
+                    // question forms are drawn as they ended up.
+                    onWidget={openArchived ? undefined : actOnWidget}
+                    onReplayEffect={fx.replay}
                   />
                 ))}
                 <div ref={thread.endRef} />
@@ -368,13 +393,16 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
                 </p>
               ) : (
                 <>
-                  {showGifs && (
-                    <GifPicker
-                      sets={gifSets}
+                  {showExtras && (
+                    <ExtrasSheet
+                      gifSets={gifSets}
                       token={session.token}
-                      onPick={pickGif}
-                      onTab={setGifTab}
-                      onClose={() => setShowGifs(false)}
+                      onPickGif={pickGif}
+                      onGifTab={setGifTab}
+                      effect={effect}
+                      onEffect={(e) => { setEffect(e); inputRef.current?.focus() }}
+                      onWidget={sendWidget}
+                      onClose={() => setShowExtras(false)}
                     />
                   )}
                   <Composer
@@ -383,8 +411,10 @@ export default function AdminInbox({ session, onLock, onDropped = onLock }) {
                     onSubmit={submit}
                     onPickFile={pickFile}
                     onSendRecording={sendRecording}
-                    onToggleGifs={toggleGifs}
-                    gifsOpen={showGifs}
+                    onToggleExtras={toggleExtras}
+                    extrasOpen={showExtras}
+                    effect={effect}
+                    onClearEffect={() => setEffect(null)}
                     placeholder="Reply"
                     replyTo={replyTo}
                     self="admin"

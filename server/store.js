@@ -20,6 +20,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { cleanText } from './links.js'
+import { questionOfTheDay } from './questions.js'
 
 const RESUME_WINDOW = 24 * 60 * 60 * 1000 // idle threads stay resumable this long
 const TWO_DAYS = 2 * 24 * 60 * 60 * 1000 // unread threads stay resumable this long
@@ -55,6 +56,161 @@ const SUMMARY_EXCERPT_MAX = 90
 function mediaKind(attachments, key = 'mediaKind') {
   const kind = attachments?.[0]?.kind
   return kind === 'audio' || kind === 'video' ? { [key]: kind } : {}
+}
+
+// Full-screen effects a message may carry. An allowlist, not a pattern: the
+// value comes straight off the wire and is stored on the record, so anything
+// the client invents is dropped rather than kept for some future reader to
+// trip over.
+export const EFFECTS = new Set(['confetti', 'hearts'])
+
+// --- widgets -----------------------------------------------------------------
+// A widget message is an ordinary record whose body is a small shared thing
+// instead of words. Its creation fields live on the record; everything that
+// happens to it afterwards is a `widget-event` control row, folded on read the
+// way reactions are. So the transcript stays append-only and a widget's state
+// is always a pure function of what is on disk.
+
+const COUNTDOWN_TITLE_MAX = 80
+const QUESTION_MAX = 200
+const ANSWER_MAX = 500
+const COUNTDOWN_HORIZON = 5 * 365.25 * 24 * 60 * 60 * 1000 // "at most 5 years ahead"
+const WIDGET_LABELS = { countdown: 'Countdown', question: 'Question', ttt: 'Game' }
+const LINES = [
+  [0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6],
+]
+
+const isRole = (r) => r === 'guest' || r === 'admin'
+const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+
+// What a widget request from a client becomes on the record, or null when any
+// part of it is wrong. Nothing is repaired or truncated: a request that is
+// only partly valid is refused whole, so a modified client cannot get a
+// half-understood widget into the transcript. Only the fields named here are
+// copied, so nothing else the client sent can ride along.
+export function cleanWidget(raw, now) {
+  if (!isObject(raw)) return null
+  if (raw.kind === 'countdown') {
+    const title = typeof raw.title === 'string' ? raw.title.trim() : ''
+    if (!title || title.length > COUNTDOWN_TITLE_MAX) return null
+    const at = raw.at
+    if (typeof at !== 'number' || !Number.isFinite(at)) return null
+    if (at <= now || at > now + COUNTDOWN_HORIZON) return null
+    return { kind: 'countdown', title, at }
+  }
+  if (raw.kind === 'question') {
+    // No `q` at all asks for today's question. A `q` that is present has to be
+    // a real custom question: an empty one is a mistake, not a request for the
+    // daily one, so it is refused rather than quietly swapped.
+    if (raw.q === undefined) return { kind: 'question', ...questionOfTheDay(now) }
+    const q = typeof raw.q === 'string' ? raw.q.trim() : ''
+    if (!q || q.length > QUESTION_MAX) return null
+    return { kind: 'question', q }
+  }
+  if (raw.kind === 'ttt') return { kind: 'ttt' }
+  return null
+}
+
+// The state of a widget with no events applied, from its record. Null for a
+// widget that is not one we know (a future kind, a damaged row), in which case
+// the message is delivered as a plain empty bubble without a widget rather
+// than failing the transcript.
+function initialWidget(r) {
+  const w = r?.widget
+  if (!isObject(w)) return null
+  if (w.kind === 'countdown') {
+    if (typeof w.title !== 'string' || typeof w.at !== 'number' || !Number.isFinite(w.at)) return null
+    return { kind: 'countdown', title: w.title, at: w.at }
+  }
+  if (w.kind === 'question') {
+    if (typeof w.q !== 'string' || !w.q) return null
+    return {
+      kind: 'question', q: w.q, ...(typeof w.day === 'string' ? { day: w.day } : {}),
+      answers: {},
+    }
+  }
+  if (w.kind === 'ttt') {
+    if (!isRole(r.from)) return null // X is whoever sent it
+    return { kind: 'ttt', board: Array(9).fill(null), x: r.from, next: r.from, winner: null, line: null }
+  }
+  return null
+}
+
+// One action applied to a widget: { state, action } with the action as it
+// should be stored, or null when it is not allowed (out of turn, cell taken,
+// game over, answer already given, wrong shape for this kind of widget). The
+// same function decides at write time and replays at read time, so an event
+// that was valid when written is valid when folded and a bad row on disk is
+// simply skipped.
+function stepWidget(state, actor, action) {
+  if (!state || !isRole(actor) || !isObject(action)) return null
+  if (state.kind === 'question') {
+    if (typeof action.answer !== 'string') return null
+    const answer = action.answer.trim()
+    if (!answer || answer.length > ANSWER_MAX) return null
+    if (state.answers[actor] !== undefined) return null // an answer is final
+    return { state: { ...state, answers: { ...state.answers, [actor]: answer } }, action: { answer } }
+  }
+  if (state.kind === 'ttt') {
+    const cell = action.cell
+    if (!Number.isInteger(cell) || cell < 0 || cell > 8) return null
+    if (state.winner || state.next !== actor || state.board[cell] !== null) return null
+    const board = state.board.slice()
+    board[cell] = actor
+    const line = LINES.find(([a, b, c]) => board[a] && board[a] === board[b] && board[a] === board[c]) ?? null
+    const winner = line ? actor : board.every(Boolean) ? 'draw' : null
+    const next = winner ? null : actor === 'guest' ? 'admin' : 'guest'
+    return { state: { ...state, board, next, winner, line }, action: { cell } }
+  }
+  return null // a countdown takes no actions
+}
+
+// The widget of a message as it stands once its events are replayed. RAW: for
+// a question this includes both answers, so it is for the store's own
+// decisions and for maskFor, and must never be sent as it is.
+function foldWidget(r, events) {
+  let state = initialWidget(r)
+  if (!state) return null
+  for (const ev of events || []) {
+    const step = stepWidget(state, ev?.actor, ev?.action)
+    if (step) state = step.state
+  }
+  return state
+}
+
+// What one viewer may see of a message. For everything but a question this is
+// the message itself. A question answer is hidden from the other side until
+// both have answered, and this is the only function that decides it: every
+// path that sends a message to a socket goes through here with the role of the
+// socket it is going to.
+//
+// The role is part of the question, not an afterthought, so a call without one
+// (or with anything unrecognised) is treated as the stingiest viewer there is,
+// someone who sees no answer at all until both are in. Forgetting to pass a
+// role can therefore only ever hide something. The result is built field by
+// field instead of spread from the folded widget, so the raw answers cannot
+// travel along by accident.
+export function maskFor(msg, role) {
+  const w = msg?.widget
+  if (!w || w.kind !== 'question') return msg
+  const a = isObject(w.answers) ? w.answers : {}
+  const done = { guest: typeof a.guest === 'string', admin: typeof a.admin === 'string' }
+  const revealed = done.guest && done.admin
+  const answers = revealed ? { guest: a.guest, admin: a.admin }
+    : isRole(role) && done[role] ? { [role]: a[role] } : {}
+  return {
+    ...msg,
+    widget: {
+      kind: 'question', q: w.q, ...(w.day ? { day: w.day } : {}),
+      answered: done, answers, ...(revealed ? { revealed: true } : {}),
+    },
+  }
+}
+
+// Words for a message that has none of its own, for a reply quote and an inbox
+// row. Null for anything that is not a widget.
+function widgetLabel(msg) {
+  return msg?.widget ? WIDGET_LABELS[msg.widget.kind] ?? null : null
 }
 
 // Whether a timestamp counts as NEW activity on a session.
@@ -207,8 +363,20 @@ export class FileStore {
   // cover tap in index.js), which must not be able to keep a thread alive or
   // raise an unread signal.
   async append(sessionId, msg, now, { quiet = false } = {}) {
-    const m = this.meta[sessionId]
+    const m = this._meta(sessionId)
     if (!m) throw new Error('unknown session')
+    const record = this._record(sessionId, msg, now)
+    return this._serialize(() => this._write(sessionId, m, record, msg.from, now, quiet))
+  }
+
+  // Own lookup for sessions named by a client. `this.meta[id]` would answer
+  // for '__proto__' and friends, and the callers below write to what they find.
+  _meta(sessionId) {
+    return typeof sessionId === 'string' && Object.hasOwn(this.meta, sessionId) && sessionId !== ADMIN_KEY
+      ? this.meta[sessionId] : null
+  }
+
+  _record(sessionId, msg, now) {
     const record = {
       id: crypto.randomUUID(),
       sessionId,
@@ -226,18 +394,86 @@ export class FileStore {
     // thing about a message nobody typed a passcode to send - see "Cover taps"
     // in index.js. Absent on every ordinary message, so old rows read the same.
     if (msg.via) record.via = msg.via
+    // A full-screen effect, only from the allowlist; anything else is dropped
+    // and the message goes out plain. Absent on every ordinary message.
+    if (EFFECTS.has(msg.effect)) record.effect = msg.effect
+    // Already cleaned by cleanWidget() in createWidget(); the socket handlers
+    // never hand a client's widget to append() directly.
+    if (msg.widget) record.widget = msg.widget
+    return record
+  }
+
+  // The write and the clocks, run inside the serialized section.
+  async _write(sessionId, m, record, from, now, quiet) {
+    await fs.appendFile(this._file(sessionId), JSON.stringify(record) + '\n')
+    if (quiet) return record
+    m.lastActivityAt = now
+    if (from === 'admin') m.lastAdminMsgAt = now // tracks unread-for-guest
+    else m.lastGuestMsgAt = now // mirror field: tracks unread-for-admin
+    await this._saveMeta()
+    return record
+  }
+
+  // Create a widget message from what a client asked for. Validation, the
+  // once-a-day rule for the daily question and the append all happen inside
+  // one serialized section, for the same reason reactToMessage decides inside
+  // it: two requests arriving together must not both see "no question today
+  // yet". Returns the message as folded (raw - pass it through maskFor for
+  // whoever it goes to), or null when nothing was written: bad widget, unknown
+  // or archived thread, or today's question already asked here.
+  createWidget(sessionId, from, rawWidget, now) {
+    if (!isRole(from)) return Promise.resolve(null)
     return this._serialize(async () => {
-      await fs.appendFile(this._file(sessionId), JSON.stringify(record) + '\n')
-      if (quiet) return record
-      m.lastActivityAt = now
-      if (msg.from === 'admin') m.lastAdminMsgAt = now // tracks unread-for-guest
-      else m.lastGuestMsgAt = now // mirror field: tracks unread-for-admin
-      await this._saveMeta()
-      return record
+      const m = this._meta(sessionId)
+      if (!m || m.archived) return null
+      const widget = cleanWidget(rawWidget, now)
+      if (!widget) return null
+      if (widget.kind === 'question' && widget.day) {
+        const rows = await this._fold(sessionId)
+        if (rows.some((r) => r.widget?.kind === 'question' && r.widget.day === widget.day)) return null
+      }
+      const record = this._record(sessionId, { from, text: '', widget }, now)
+      await this._write(sessionId, m, record, from, now, false)
+      return { ...record, widget: initialWidget(record) }
     })
   }
 
-  async getSession(sessionId) {
+  // One action on a widget: an answer, a move. Whether it is allowed is decided
+  // here, against the fold as it stands inside the serialized section - so turn
+  // order and "an answer is final" cannot be raced by two sockets acting at
+  // once. What reaches the disk is the normalised action, not the client's
+  // object. Counts as activity from `actor` exactly like a message would
+  // (that is what lets "your move" raise the other side's unread signal).
+  // True if it was applied.
+  widgetAction(sessionId, messageId, actor, action, now) {
+    if (!isRole(actor) || typeof messageId !== 'string') return Promise.resolve(false)
+    return this._serialize(async () => {
+      const m = this._meta(sessionId)
+      if (!m || m.archived) return false
+      const msg = (await this._fold(sessionId)).find((r) => r.id === messageId)
+      const step = stepWidget(msg?.widget, actor, action)
+      if (!step) return false
+      await fs.appendFile(this._file(sessionId),
+        JSON.stringify({ type: 'widget-event', messageId, actor, action: step.action, ts: now }) + '\n')
+      m.lastActivityAt = now
+      if (actor === 'admin') m.lastAdminMsgAt = now
+      else m.lastGuestMsgAt = now
+      await this._saveMeta()
+      return true
+    })
+  }
+
+  // The transcript as every outgoing path should ask for it: folded, with each
+  // question masked for `role`. Without a role it is the neutral view - no
+  // answer shown until both sides are in - which is also what internal readers
+  // (summaries, quotes, lookups) get, since none of them need an answer.
+  async getSession(sessionId, role) {
+    return (await this._fold(sessionId)).map((m) => maskFor(m, role))
+  }
+
+  // The folded transcript with widget answers still in it. Private: only the
+  // store's own decisions read this, and nothing from it may be sent as is.
+  async _fold(sessionId) {
     let raw
     try {
       raw = await fs.readFile(this._file(sessionId), 'utf8')
@@ -262,8 +498,17 @@ export class FileStore {
     // Orphaned records (messageId not present) simply never match anything
     // below, since we only apply reactions while mapping known message ids.
     const reactions = new Map() // messageId -> Map(actor -> emoji|null)
+    // Widget actions, in order, per message. Whether each one counts is decided
+    // when a widget is folded (stepWidget), so a malformed or out-of-turn row
+    // here costs that row and nothing else.
+    const events = new Map() // messageId -> widget-event rows
     for (const r of rows) {
-      if (r.type === 'attach-archive') archived.set(r.attachId, true)
+      if (!r || typeof r !== 'object') continue // a line of valid JSON that is not a record
+      if (r.type === 'widget-event') {
+        if (typeof r.messageId !== 'string') continue
+        if (!events.has(r.messageId)) events.set(r.messageId, [])
+        events.get(r.messageId).push(r)
+      } else if (r.type === 'attach-archive') archived.set(r.attachId, true)
       else if (r.type === 'attach-restore') archived.set(r.attachId, false)
       else if (r.type === 'react') {
         if (!r.messageId || (r.actor !== 'guest' && r.actor !== 'admin')) continue
@@ -277,8 +522,18 @@ export class FileStore {
       // junk. Requiring the id (rather than blacklisting control types) means a
       // future control type, or a truncated write, can't leak in as a phantom
       // blank message.
-      .filter((r) => r && r.id && r.type !== 'attach-archive' && r.type !== 'attach-restore' && r.type !== 'react')
-      .map((r) => {
+      .filter((r) => r && r.id && r.type !== 'attach-archive' && r.type !== 'attach-restore'
+        && r.type !== 'react' && r.type !== 'widget-event')
+      .map((row) => {
+        let r = row
+        if ('widget' in r) {
+          // Replace the stored creation fields with the folded state, or drop
+          // a widget we cannot read. Never spread the stored one: whatever
+          // else a row carries is not ours to pass on.
+          const { widget: stored, ...rest } = r
+          const widget = foldWidget(r, events.get(r.id))
+          r = widget ? { ...rest, widget } : rest
+        }
         const byActor = reactions.get(r.id)
         const withReactions = byActor
           ? { ...r, reactions: Object.fromEntries([...byActor].filter(([, e]) => e !== null)) }
@@ -302,8 +557,8 @@ export class FileStore {
   // guest lands on - a divider that lives in a page they never loaded would say
   // nothing. The stretch is capped so one very stale thread cannot undo the
   // whole point.
-  async getWindow(sessionId, { seenAt } = {}) {
-    const all = await this.getSession(sessionId)
+  async getWindow(sessionId, { seenAt, role } = {}) {
+    const all = await this.getSession(sessionId, role)
     let start = Math.max(0, all.length - WINDOW)
     if (seenAt != null) {
       const firstUnread = all.findIndex((m) => m.from === 'admin' && m.ts > seenAt)
@@ -320,8 +575,8 @@ export class FileStore {
   // trip instead of paging blind. An unknown `before` is an empty page with
   // nothing more behind it; an unknown or out-of-order `until` is an empty page
   // that still reports honestly whether older messages exist.
-  async getOlder(sessionId, before, until) {
-    const all = await this.getSession(sessionId)
+  async getOlder(sessionId, before, until, role) {
+    const all = await this.getSession(sessionId, role)
     // No `before` means from the newest message: the first page of a thread
     // the client has not opened yet.
     const end = before == null ? all.length : all.findIndex((m) => m.id === before)
@@ -349,8 +604,8 @@ export class FileStore {
     }
     return null
   }
-  async getMessage(sessionId, messageId) {
-    return (await this.getSession(sessionId)).find((m) => m.id === messageId) || null
+  async getMessage(sessionId, messageId, role) {
+    return (await this.getSession(sessionId, role)).find((m) => m.id === messageId) || null
   }
 
   // Append-only tombstones for attachment delete/restore. The blob bytes are
@@ -428,7 +683,11 @@ export class FileStore {
       // Cleaned BEFORE the cut: a record written before ingest cleaning may
       // still hold a raw link, and truncating first could leave half an
       // identifier that no later pass recognises as part of a URL.
-      const text = cleanText(String(target.text ?? '')).replace(/\s+/g, ' ').trim()
+      // A widget has no words, so it is quoted by what it is, in the same slot
+      // a photo's "Photo" would fill. Never its contents: a question's answers
+      // are not the quote's to carry (getSession here is the neutral view).
+      const text = widgetLabel(target)
+        ?? cleanText(String(target.text ?? '')).replace(/\s+/g, ' ').trim()
       return {
         id: target.id,
         from: target.from,
@@ -458,7 +717,7 @@ export class FileStore {
   // Advance the guest's "last seen" marker to now, returning the PREVIOUS value
   // so the caller can draw an unread divider before messages newer than it.
   async markGuestSeen(sessionId, now) {
-    const m = this.meta[sessionId]
+    const m = this._meta(sessionId)
     if (!m) return now
     const prev = m.guestSeenAt ?? m.createdAt
     return this._serialize(async () => {
@@ -476,12 +735,19 @@ export class FileStore {
   // No-ops on an archived session, mirroring touch(). Reading an archived thread
   // from the history panel is how you decide whether to restore it, and a list
   // where looking at a row has side effects is a list nobody can use safely.
+  //
+  // Returns the marker as it was BEFORE this call (0 if the thread was never
+  // opened), the way markGuestSeen does, so the open that advances it can still
+  // tell the client where "new" started.
   markAdminSeen(sessionId, now) {
     return this._serialize(async () => {
-      const m = this.meta[sessionId]
-      if (!m || m.archived) return
+      const m = this._meta(sessionId)
+      if (!m) return 0
+      const prev = m.adminSeenAt ?? 0
+      if (m.archived) return prev
       m.adminSeenAt = now
       await this._saveMeta()
+      return prev
     })
   }
 
@@ -584,7 +850,7 @@ export class FileStore {
       firstTs: messages[0]?.ts ?? null,
       lastTs: last?.ts ?? null,
       lastFrom: last?.from ?? null,
-      lastText: cleanText(last?.text ?? '').slice(0, SUMMARY_EXCERPT_MAX),
+      lastText: widgetLabel(last) ?? cleanText(last?.text ?? '').slice(0, SUMMARY_EXCERPT_MAX),
       // Lets a row say "Photo" instead of rendering an empty excerpt, same as
       // replySnapshot's media flag.
       lastMedia: !!last?.attachments?.length,

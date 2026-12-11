@@ -71,10 +71,28 @@ export default {
           '45%': { opacity: '1', transform: 'scale(1)' },
           '100%': { opacity: '0', transform: 'scale(1)' },
         },
+        // Message effects (src/covert/effects.jsx). Each particle sets its own
+        // drift (--fx-dx) and spin (--fx-rot) as custom properties, so one pair
+        // of keyframes serves every piece. Both end at opacity 0 and are
+        // `both`-filled: a piece waiting out its delay is invisible, and one
+        // that has landed leaves nothing behind.
+        'fx-fall': {
+          '0%': { opacity: '1', transform: 'translate3d(0, -8vh, 0) rotate(0deg)' },
+          '80%': { opacity: '1' },
+          '100%': { opacity: '0', transform: 'translate3d(var(--fx-dx, 0), 108vh, 0) rotate(var(--fx-rot, 360deg))' },
+        },
+        'fx-rise': {
+          '0%': { opacity: '0', transform: 'translate3d(0, 0, 0) scale(0.5)' },
+          '12%': { opacity: '1' },
+          '70%': { opacity: '1' },
+          '100%': { opacity: '0', transform: 'translate3d(var(--fx-dx, 0), -105vh, 0) scale(1.1)' },
+        },
       },
       animation: {
         glow: 'glow 3.2s ease-in-out infinite',
         'heart-pop': 'heart-pop 0.7s ease-out forwards',
+        'fx-fall': 'fx-fall 2s ease-in both',
+        'fx-rise': 'fx-rise 2s ease-out both',
       },
     },
   },
