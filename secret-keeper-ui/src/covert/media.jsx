@@ -109,7 +109,10 @@ function describe(err) {
 // `onSend(file, seconds, onProgress)` uploads and sends; it resolves true once
 // the note is on its way, and calls onProgress(0..1) as the bytes go up. Until then the recording is kept, so a failed upload costs a
 // retry, not the recording.
-export function Recorder({ onSend, onClose }) {
+// `audioOnly` drops the Voice / Video choice (the cover note box takes voice
+// only). `onSend` may resolve to a string instead of false: that is the reason
+// shown, for a host whose refusals are not all about the connection.
+export function Recorder({ onSend, onClose, audioOnly = false }) {
   const [mode, setMode] = useState('audio') // 'audio' | 'video'
   const [facing, setFacing] = useState('user') // 'user' | 'environment'
   const [phase, setPhase] = useState('ready') // 'ready' | 'recording' | 'review' | 'sending'
@@ -299,8 +302,11 @@ export function Recorder({ onSend, onClose }) {
     setSent(0)
     const ok = await onSend(take.file, take.seconds, (f) => { if (alive.current) setSent(f) }).catch(() => false)
     if (!alive.current) return
-    if (ok) onClose()
-    else { setError('Could not send. Check the connection and try again.'); setPhase('review') }
+    if (ok === true) onClose()
+    else {
+      setError(typeof ok === 'string' ? ok : 'Could not send. Check the connection and try again.')
+      setPhase('review')
+    }
   }
 
   function close() {
@@ -348,6 +354,11 @@ export function Recorder({ onSend, onClose }) {
         {phase === 'ready' && (
           <>
             <RoundButton onClick={close} label="Close recorder"><XMarkIcon className="h-5 w-5" /></RoundButton>
+            {audioOnly ? (
+              <p className="flex min-w-0 flex-1 items-center justify-center gap-1.5 text-sm text-chat-muted">
+                <MicrophoneIcon className="h-4 w-4" /> Voice
+              </p>
+            ) : (
             <div className="flex min-w-0 flex-1 justify-center gap-1 rounded-full bg-chat-surface p-1" role="tablist">
               <ModeTab active={mode === 'audio'} onClick={() => { setError(null); release(); setMode('audio') }}>
                 <MicrophoneIcon className="h-4 w-4" /> Voice
@@ -356,6 +367,7 @@ export function Recorder({ onSend, onClose }) {
                 <VideoCameraIcon className="h-4 w-4" /> Video
               </ModeTab>
             </div>
+            )}
             <button
               type="button"
               onClick={start}

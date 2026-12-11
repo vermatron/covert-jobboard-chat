@@ -49,6 +49,11 @@ const lampLimiter = new RateLimiter({ max: 30, windowMs: 60_000 })
 // ever add to the transcript - at most this many fixed lines an hour.
 const tapLimiter = new RateLimiter({ max: 4, windowMs: 60_000 })
 const tapCeiling = new RateLimiter({ max: 20, windowMs: 60 * 60_000 })
+// Cover voice notes: far smaller than the chat's own recordings may be, and
+// counted across everyone, because all it takes to send one is the day code.
+// Ten minutes of voice at the recorder's bitrate is about 5 MB.
+const VOICE_NOTE_MAX_BYTES = 25 * 1024 * 1024
+const voiceCeiling = new RateLimiter({ max: 30, windowMs: 60 * 60_000 })
 
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
@@ -75,6 +80,18 @@ function json(res, code, body) {
 
 // A 404 that looks identical whether the feature is absent or auth failed.
 const notFound = (res) => { res.writeHead(404); res.end('Not found') }
+
+// Turns down an upload that is still arriving. The answer is sent first and
+// the rest of the body is read and thrown away for a moment, because a client
+// that is cut off mid-send reports a broken connection and never reads the
+// status it was given. Then the connection goes.
+function refuseUpload(req, res, status, why) {
+  if (res.destroyed || res.headersSent) return
+  res.writeHead(status, { connection: 'close' })
+  res.end(why)
+  req.resume()
+  setTimeout(() => req.destroy(), 3000).unref()
+}
 
 function bearer(req) {
   const h = req.headers['authorization'] || ''
@@ -463,7 +480,16 @@ async function deliverTap(from, now) {
 //    door to guess the code through.
 //  - No token is issued and nothing is read: the answer is an empty object.
 //  - The thread is hers, chosen here; the request names nobody.
-//  - Text only, trimmed and capped. No attachments, no quote, no gif id.
+//  - Text, trimmed and capped, or one voice note (below). No pictures, no
+//    video, no quote, no gif id.
+//
+// A voice note is the same thing with sound for words. The body of the request
+// is the recording itself, so the code cannot ride in it: it comes in the
+// Authorization header, which is the one header a reverse proxy's access log
+// leaves out. It is checked BEFORE a byte of the body is read - nobody
+// without the code gets to write to the disk - and a wrong one spends the
+// same sign-in budget and gets the same 404. Audio only: a type that is not an
+// allowlisted audio type is a 404 too.
 const NOTE_MAX = 4000
 
 // null when there is nothing to send, so the caller 404s.
@@ -472,7 +498,37 @@ function noteText(text) {
   return t || null
 }
 
-async function deliverNote(from, text, now) {
+// The allowlisted audio type of a request whose body is a recording, or null.
+function voiceType(req) {
+  const mime = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
+  return kindOf(mime) === 'audio' && blobs.isAllowed(mime) ? mime : null
+}
+
+// Stores the recording and delivers it as a note. The caller has already
+// checked the code, so from here on a failure is said plainly - the 404 that
+// hides the feature is for callers who have not proved anything.
+// `onStored` runs once the recording is safely on disk (the admin's login is
+// recorded there, not on an upload that never arrived).
+async function deliverVoice(req, res, from, mime, onStored) {
+  const fail = (status, why) => refuseUpload(req, res, status, why)
+  if (Number(req.headers['content-length']) > VOICE_NOTE_MAX_BYTES) return fail(413, 'Too large')
+  if (!voiceCeiling.allow('all')) return fail(429, 'Too many')
+  let meta
+  try {
+    meta = await blobs.write(req, {
+      mime, name: 'note', duration: req.headers['x-duration'], maxBytes: VOICE_NOTE_MAX_BYTES,
+    })
+  } catch (e) {
+    if (e instanceof TooLarge) return fail(413, 'Too large')
+    console.error('voice note failed:', e.message)
+    return fail(500, 'Failed')
+  }
+  await onStored?.()
+  await deliverNote(from, { attachments: [meta] }, Date.now())
+  return json(res, 200, {})
+}
+
+async function deliverNote(from, body, now) {
   // Proved, so it may open a thread where a tap may not - the same thing a
   // guest sign-in or the admin's "new chat" would have done.
   // Her resumable thread, or failing that the newest one still in the inbox,
@@ -480,7 +536,7 @@ async function deliverNote(from, text, now) {
   const meta = store.activeSessionFor(SIGNAL_NICKNAME, now)
     ?? store.listSessions(SIGNAL_NICKNAME)[0]
     ?? await store.createSession(SIGNAL_NICKNAME, SIGNAL_DISPLAY, now)
-  await deliverToDesignated(meta, { from, text }, now)
+  await deliverToDesignated(meta, { from, ...body }, now)
 }
 
 wss.on('connection', (ws, req, auth) => {
@@ -716,6 +772,13 @@ async function handle(req, res) {
   // Guest auth: nickname + date code. Wrong code and no-feature are identical.
   if (p === '/api/auth' && req.method === 'POST') {
     if (!limiter.allow(clientKey(req))) return notFound(res)
+    // A cover voice note: the body is audio, the day code is in the
+    // Authorization header. See "Cover notes" above.
+    const voice = voiceType(req)
+    if (voice) {
+      if (bearer(req) !== computeCode()) return notFound(res)
+      return deliverVoice(req, res, 'guest', voice)
+    }
     const { code, nickname, text } = await readBody(req)
     // A cover note: the day code and a message, no nickname and no token. See
     // "Cover notes" above. `text` present is what selects it, so a body with
@@ -723,7 +786,7 @@ async function handle(req, res) {
     if (text !== undefined) {
       const t = noteText(text)
       if (!t || code !== computeCode()) return notFound(res)
-      await deliverNote('guest', t, Date.now())
+      await deliverNote('guest', { text: t }, Date.now())
       return json(res, 200, {})
     }
     if (!nickname || code !== computeCode()) return notFound(res) // anti-enumeration
@@ -749,6 +812,12 @@ async function handle(req, res) {
   // Admin auth: separate code.
   if (p === '/api/admin/auth' && req.method === 'POST') {
     if (!limiter.allow(clientKey(req))) return notFound(res)
+    // The admin's cover voice note: audio body, password in Authorization.
+    const voice = voiceType(req)
+    if (voice) {
+      if (bearer(req) !== adminPassword()) return notFound(res)
+      return deliverVoice(req, res, 'admin', voice, () => store.recordAdminLogin(Date.now()))
+    }
     const { code, text } = await readBody(req)
     if (code !== adminPassword()) return notFound(res)
     // The admin's cover note. Checked after the password, so a note with a
@@ -758,7 +827,7 @@ async function handle(req, res) {
       const t = noteText(text)
       if (!t) return notFound(res)
       await store.recordAdminLogin(Date.now())
-      await deliverNote('admin', t, Date.now())
+      await deliverNote('admin', { text: t }, Date.now())
       return json(res, 200, {})
     }
     await store.recordAdminLogin(Date.now()) // guest-side last-seen is derived from this
@@ -778,7 +847,7 @@ async function handle(req, res) {
       })
       return json(res, 200, { blobId: meta.blobId, meta })
     } catch (e) {
-      if (e instanceof TooLarge) { res.writeHead(413); return res.end('Too large') }
+      if (e instanceof TooLarge) return refuseUpload(req, res, 413, 'Too large')
       if (e instanceof BadType) return notFound(res) // wrong type looks like no feature
       res.writeHead(500); return res.end('Upload failed')
     }

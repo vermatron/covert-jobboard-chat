@@ -109,6 +109,11 @@ export class BlobStore {
 
   async init() {
     await fs.mkdir(this.dir, { recursive: true })
+    // Partials left by an upload that was cut off while a previous run was
+    // going down. Nothing refers to a .tmp- file, so they are only disk.
+    for (const f of await fs.readdir(this.dir)) {
+      if (f.startsWith('.tmp-')) await fs.unlink(path.join(this.dir, f)).catch(() => {})
+    }
     // thumbs/ is made on the first successful render, not here, so a store
     // that has never rendered anything looks exactly as it always did.
     let names = []
@@ -151,21 +156,29 @@ export class BlobStore {
   // in-flight upload as a blob no matter when it is called. The rename is a
   // create-time move rather than a mutation of anything already published, so
   // it does not fight the append-only grain of the rest of the store.
-  async write(src, { mime, name, duration }) {
+  // `maxBytes` lowers the size cap for a caller that wants less than the
+  // type's own (the cover voice note); it never raises it.
+  async write(src, { mime, name, duration, maxBytes }) {
     if (!this.isAllowed(mime)) throw new BadType(mime)
     const ext = EXT[mime]
     const kind = kindOf(mime)
-    const cap = capFor(mime)
+    const cap = Math.min(capFor(mime), maxBytes ?? Infinity)
     const temp = path.join(this.dir, `.tmp-${crypto.randomUUID()}`)
     const hash = crypto.createHash('sha256')
     const out = createWriteStream(temp)
     let size = 0
+    let ended = false // the source finished properly
+    let over = false // the size cap was hit
     try {
       await new Promise((resolve, reject) => {
         src.on('data', (chunk) => {
           size += chunk.length
+          if (over) return // already refused: the rest is not ours to keep
           if (size > cap) {
-            src.destroy()
+            // The source is left alone. Destroying it here took the socket
+            // with it, so the caller's 413 never reached the client; the
+            // caller answers and then decides what happens to the rest.
+            over = true
             out.destroy()
             reject(new TooLarge())
             return
@@ -173,8 +186,11 @@ export class BlobStore {
           hash.update(chunk)
           out.write(chunk)
         })
-        src.on('end', () => out.end(resolve))
+        src.on('end', () => { ended = true; out.end(resolve) })
         src.on('error', reject)
+        // A phone that loses its connection mid-upload: the request closes
+        // without ever ending. After 'end' this is a no-op.
+        src.on('close', () => { if (!ended && !over) reject(new Error('upload cut off')) })
         out.on('error', reject)
       })
     } catch (e) {
@@ -183,6 +199,10 @@ export class BlobStore {
       // in flight when we unlink - the file then gets created AFTER the
       // unlink and the partial survives. Wait for the stream to be fully
       // closed before deleting.
+      // Destroyed here, not only on the size guard: a cut-off upload left the
+      // stream open, which kept the partial on disk and this call waiting
+      // for a 'close' that was never coming.
+      out.destroy()
       if (!out.closed) await new Promise((r) => out.once('close', r))
       await fs.unlink(temp).catch(() => {}) // drop the partial
       throw e // no temp, and no target was ever named
