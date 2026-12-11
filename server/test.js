@@ -1910,6 +1910,219 @@ test('cover note shares the sign-in limiter: five wrong-code attempts and the ri
   })
 })
 
+// --- Cover voice notes -------------------------------------------------------
+// The same two routes, but the body is a recording and the code rides in the
+// Authorization header, checked before the body is read.
+
+const voicePost = (base, path, { code, type = 'audio/webm', body = crypto.randomBytes(64), duration, ip } = {}) => fetch(base + path, {
+  method: 'POST',
+  headers: {
+    'content-type': type,
+    ...(code !== undefined ? { authorization: `Bearer ${code}` } : {}),
+    ...(duration !== undefined ? { 'x-duration': String(duration) } : {}),
+    ...(ip ? { 'x-forwarded-for': ip } : {}),
+  },
+  body,
+})
+
+// Stored blob files, ignoring the thumbs directory.
+const blobFiles = async (dataDir) =>
+  (await fs.readdir(path.join(dataDir, 'blobs')).catch(() => [])).filter((f) => f !== 'thumbs')
+
+test('voice note from the guest side: day code in Authorization lands an audio attachment with its duration, no token', async () => {
+  await withServer(async (base, dataDir) => {
+    const audio = crypto.randomBytes(64)
+    const r = await voicePost(base, '/api/auth', { code: computeCode(), body: audio, duration: 7.46 })
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), {}, 'no token, nothing read back')
+    await settle()
+
+    assert.deepEqual(await blobFiles(dataDir), [
+      `${crypto.createHash('sha256').update(audio).digest('hex')}.weba`,
+    ])
+    assert.deepEqual(await signals(base), { search: false, briefcase: true }, 'unread for the admin like a typed message')
+
+    const ids = await adminSessionIds(base)
+    assert.equal(ids.length, 1, 'the note created the thread')
+    const msgs = await adminReads(base, ids[0])
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].from, 'guest')
+    assert.equal('via' in msgs[0], false, 'proved, so no cover mark')
+    assert.equal(msgs[0].attachments.length, 1)
+    const [att] = msgs[0].attachments
+    assert.equal(att.kind, 'audio')
+    assert.equal(att.mime, 'audio/webm')
+    assert.equal(att.duration, 7.5, 'the client duration, rounded to a tenth')
+  })
+})
+
+test('voice note from the admin side: the password in Authorization lands an admin audio message and records the login', async () => {
+  await withServer(async (base, dataDir) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const r = await voicePost(base, '/api/admin/auth', { code: ADMIN_PW, type: 'audio/mp4', duration: 3 })
+    assert.equal(r.status, 200)
+    assert.deepEqual(await r.json(), {})
+    await settle()
+    assert.deepEqual(await signals(base), { search: true, briefcase: false })
+
+    // Read before adminReads below signs in again.
+    const meta = JSON.parse(await fs.readFile(path.join(dataDir, 'sessions.json'), 'utf8'))
+    assert.equal(typeof meta._admin?.adminLastLoginAt, 'number', 'the note counts as an admin login, like the text note')
+
+    const msgs = await adminReads(base, g.sessionId)
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].from, 'admin')
+    assert.equal('via' in msgs[0], false)
+    assert.equal(msgs[0].attachments[0].kind, 'audio')
+    assert.equal(msgs[0].attachments[0].mime, 'audio/mp4')
+    assert.equal(msgs[0].attachments[0].duration, 3)
+  })
+})
+
+test('voice note reaches a connected admin socket and the guest socket live', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    const a = await adminAuth(base)
+    const guest = await wsWatch(base, g.token)
+    const admin = await wsWatch(base, a.token)
+    await settle()
+
+    await voicePost(base, '/api/auth', { code: computeCode(), duration: 2 })
+    await settle()
+    for (const w of [guest, admin]) {
+      const m = w.last('message')?.message
+      assert.equal(m?.from, 'guest')
+      assert.equal(m.attachments[0].kind, 'audio')
+    }
+
+    await voicePost(base, '/api/admin/auth', { code: ADMIN_PW, ip: '203.0.113.50' })
+    await settle()
+    for (const w of [guest, admin]) {
+      const m = w.last('message')?.message
+      assert.equal(m?.from, 'admin')
+      assert.equal(m.attachments[0].kind, 'audio')
+    }
+    guest.ws.close(); admin.ws.close()
+  })
+})
+
+test('voice note refused with a plain 404 and nothing written: wrong code, no code, video type, unknown audio type', async () => {
+  await withServer(async (base, dataDir) => {
+    const bad = [
+      ['/api/auth', { code: 'nope' }],
+      ['/api/auth', {}],
+      ['/api/auth', { code: computeCode(), type: 'video/webm' }],
+      ['/api/auth', { code: computeCode(), type: 'audio/x-unknown' }],
+      ['/api/auth', { code: computeCode(), type: 'audio/mpeg' }],
+      ['/api/admin/auth', { code: 'nope' }],
+      ['/api/admin/auth', { code: ADMIN_PW, type: 'video/mp4' }],
+      ['/api/admin/auth', { code: ADMIN_PW, type: 'audio/x-unknown' }],
+      // The day code is not the admin password, nor the reverse.
+      ['/api/admin/auth', { code: computeCode() }],
+      ['/api/auth', { code: ADMIN_PW }],
+    ]
+    let i = 0
+    for (const [p, opts] of bad) {
+      const r = await voicePost(base, p, { ...opts, ip: `198.51.100.${++i}` })
+      assert.equal(r.status, 404, `${p} ${JSON.stringify(opts)}`)
+    }
+    await settle()
+    assert.deepEqual(await blobFiles(dataDir), [], 'no blob written to disk')
+    assert.deepEqual(await adminSessionIds(base), [], 'no message, no thread')
+    assert.deepEqual(await signals(base), { search: false, briefcase: false })
+    const meta = JSON.parse(await fs.readFile(path.join(dataDir, 'sessions.json'), 'utf8').catch(() => '{}'))
+    // adminSessionIds signed in once itself; a refused note must not have recorded one before that.
+    assert.ok(meta._admin === undefined || typeof meta._admin.adminLastLoginAt === 'number')
+  })
+})
+
+test('a refused voice note looks identical to a failed sign-in', async () => {
+  await withServer(async (base) => {
+    const failed = await fetch(base + '/api/auth', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.201' },
+      body: JSON.stringify({ nickname: 'x', code: 'nope' }),
+    })
+    const voice = await voicePost(base, '/api/auth', { code: 'nope', ip: '198.51.100.202' })
+    const video = await voicePost(base, '/api/auth', { code: computeCode(), type: 'video/webm', ip: '198.51.100.203' })
+    const text = await failed.text()
+    for (const r of [voice, video]) {
+      assert.equal(r.status, failed.status)
+      assert.equal(await r.text(), text)
+      assert.equal(r.headers.get('content-type'), failed.headers.get('content-type'))
+    }
+  })
+})
+
+// A cover voice note has its own, much smaller cap than a recording sent from
+// inside the chat (25 MB). The refusal has to arrive as a 413, not as a broken
+// connection: the client keeps the take and says why.
+test('voice note over its cap is a 413 and leaves nothing behind', async () => {
+  await withServer(async (base, dataDir) => {
+    const big = Buffer.alloc(25 * 1024 * 1024 + 1024)
+    let status
+    try {
+      status = (await voicePost(base, '/api/auth', { code: computeCode(), body: big })).status
+    } catch (e) {
+      assert.fail(`expected a 413 response, the connection failed instead: ${e.cause?.code ?? e.message}`)
+    }
+    assert.equal(status, 413)
+    await settle()
+    assert.deepEqual(await blobFiles(dataDir), [], 'partial upload cleaned up')
+    assert.deepEqual(await adminSessionIds(base), [])
+  })
+})
+
+test('voice note shares the sign-in limiter: five wrong-code attempts and the right code is refused too', async () => {
+  await withServer(async (base, dataDir) => {
+    for (let i = 0; i < 5; i++) {
+      const r = await voicePost(base, '/api/auth', { code: 'wrong' })
+      assert.equal(r.status, 404)
+    }
+    const r = await voicePost(base, '/api/auth', { code: computeCode() })
+    assert.equal(r.status, 404, 'the box is not a second door to guess the code through')
+    await settle()
+    assert.deepEqual(await blobFiles(dataDir), [])
+    // Same budget as a wrong text note or a wrong sign-in: it is the one bucket.
+    const t = await notePost(base, '/api/auth', { code: computeCode(), text: 'x' })
+    assert.equal(t.status, 404)
+  })
+})
+
+test('wrong sign-ins and wrong text notes spend the budget a voice note then finds empty', async () => {
+  await withServer(async (base) => {
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await notePost(base, '/api/auth', { code: 'wrong', text: 'x' })).status, 404)
+    }
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(base + '/api/auth', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ nickname: 'x', code: 'wrong' }),
+      })
+      assert.equal(r.status, 404)
+    }
+    assert.equal((await voicePost(base, '/api/auth', { code: computeCode() })).status, 404)
+  })
+})
+
+test('text notes and plain sign-ins are unchanged beside voice notes', async () => {
+  await withServer(async (base) => {
+    const g = await guestAuth(base, SIGNAL_NICK)
+    assert.ok(g.token, 'plain sign-in still issues a token')
+    const t = await notePost(base, '/api/auth', { code: computeCode(), text: 'typed' })
+    assert.equal(t.status, 200)
+    assert.deepEqual(await t.json(), {})
+    const a = await notePost(base, '/api/admin/auth', { code: ADMIN_PW, text: 'typed admin' })
+    assert.equal(a.status, 200)
+    await voicePost(base, '/api/auth', { code: computeCode(), duration: 1 })
+    await settle()
+    const msgs = await adminReads(base, g.sessionId)
+    assert.deepEqual(msgs.map((m) => [m.from, m.text, m.attachments.length]),
+      [['guest', 'typed', 0], ['admin', 'typed admin', 0], ['guest', '', 1]])
+  })
+})
+
 test('lamp taps are rate limited without blocking honest use', async () => {
   await withServer(async (base) => {
     // 30/minute: a run of real taps goes through, a script hits the wall.

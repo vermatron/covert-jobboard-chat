@@ -837,7 +837,14 @@ The message is an ordinary one: no `via` mark, no "from the front page" label,
 because it was proved the same way every other message was. It lights the unread
 icons like any typed message, and it may create her thread if she has none (it
 uses her resumable thread, else her newest one in the inbox, else a new one).
-Text only, trimmed, capped at 4000 characters; no attachments, quote or gif. The
+Text, trimmed and capped at 4000 characters, or one voice note; no pictures,
+video, quote or gif. For a voice note the microphone in the box swaps the text
+area for the chat's recorder (voice only). The recording is the body of the
+request to the same route, with the code in the `Authorization` header, and the
+code is checked before any of it is read. A wrong code keeps the take for
+another try. A cover voice note is capped at 25 MB (ten minutes of voice is
+about 5 MB) and at 30 an hour across everyone, since all it takes to send one
+is the day code. The
 admin's note also counts as an admin login for the last-seen timestamp.
 
 The box is a view like the chat, so the same two clocks apply: two minutes idle,
